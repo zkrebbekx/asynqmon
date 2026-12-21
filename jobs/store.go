@@ -27,6 +27,9 @@ import (
 //   asynqmon:jobs:<id>:failures   LIST   ≤10k JSON per-item failures
 //   asynqmon:jobs:<id>:lease      STRING claim lease (SET NX PX)
 //   asynqmon:audit                STREAM capped audit log (MAXLEN ~10000)
+//
+// On Redis Cluster the id is a hash tag ("asynqmon:jobs:{<id>}"), so every
+// per-job key of one job hashes to one slot and the multi-key scripts run.
 // ****************************************************************************
 
 const (
@@ -60,11 +63,21 @@ var (
 	ErrPartialNotAcked   = errors.New("preview is incomplete; set proceed_on_partial to execute on a partial count")
 )
 
-func jobKey(id string) string        { return jobKeyPrefix + id }
-func candidatesKey(id string) string { return jobKey(id) + ":candidates" }
-func sampleKey(id string) string     { return jobKey(id) + ":sample" }
-func failuresKey(id string) string   { return jobKey(id) + ":failures" }
-func leaseKey(id string) string      { return jobKey(id) + ":lease" }
+// keyLayout names the per-job keys. The cluster layout wraps the id in a
+// hash tag. The standalone layout keeps the untagged keys, so existing jobs
+// on a single instance or Sentinel stay readable after an upgrade.
+type keyLayout struct{ cluster bool }
+
+func (k keyLayout) job(id string) string {
+	if k.cluster {
+		return jobKeyPrefix + "{" + id + "}"
+	}
+	return jobKeyPrefix + id
+}
+func (k keyLayout) candidates(id string) string { return k.job(id) + ":candidates" }
+func (k keyLayout) sample(id string) string     { return k.job(id) + ":sample" }
+func (k keyLayout) failures(id string) string   { return k.job(id) + ":failures" }
+func (k keyLayout) lease(id string) string      { return k.job(id) + ":lease" }
 
 // candidateSep joins queue and task id in a candidate ref. Task IDs are
 // UUIDs and queue names cannot contain control bytes, so 0x1f is safe.
@@ -76,6 +89,7 @@ const candidateSep = "\x1f"
 // (events.go) so SSE brokers on all replicas can fan live progress out.
 type Store struct {
 	rc     redis.UniversalClient
+	keys   keyLayout
 	events *eventPublisher
 }
 
@@ -85,7 +99,8 @@ func NewStore(rc redis.UniversalClient) *Store {
 	if rc == nil {
 		panic("jobs.NewStore: redis client is required")
 	}
-	return &Store{rc: rc, events: newEventPublisher(rc)}
+	_, cluster := rc.(*redis.ClusterClient)
+	return &Store{rc: rc, keys: keyLayout{cluster: cluster}, events: newEventPublisher(rc)}
 }
 
 // NewJobID returns a time-ordered, collision-resistant job id ("jb_<unixms>_<rand>").
@@ -226,13 +241,31 @@ func jobFromHash(m map[string]string) (*Job, error) {
 // Create persists a new job and indexes it, newest-first. The job must
 // already be validated (verb capability, reason present).
 func (s *Store) Create(ctx context.Context, j *Job) error {
-	pipe := s.rc.TxPipeline()
-	pipe.HSet(ctx, jobKey(j.ID), jobToHash(j))
-	pipe.Expire(ctx, jobKey(j.ID), jobTTL)
-	pipe.ZAdd(ctx, jobsIndexKey, redis.Z{Score: float64(j.CreatedAt.UnixMilli()), Member: j.ID})
-	// Bound the index; artifact keys of evicted jobs age out via their TTL.
-	pipe.ZRemRangeByRank(ctx, jobsIndexKey, 0, int64(-jobsIndexCap-1))
-	if _, err := pipe.Exec(ctx); err != nil {
+	writeJob := func(pipe redis.Pipeliner) error {
+		pipe.HSet(ctx, s.keys.job(j.ID), jobToHash(j))
+		pipe.Expire(ctx, s.keys.job(j.ID), jobTTL)
+		return nil
+	}
+	writeIndex := func(pipe redis.Pipeliner) error {
+		pipe.ZAdd(ctx, jobsIndexKey, redis.Z{Score: float64(j.CreatedAt.UnixMilli()), Member: j.ID})
+		// Bound the index; artifact keys of evicted jobs age out via their TTL.
+		pipe.ZRemRangeByRank(ctx, jobsIndexKey, 0, int64(-jobsIndexCap-1))
+		return nil
+	}
+	if s.keys.cluster {
+		// A transaction must stay in one slot, and the job hash and the index
+		// hash to different slots. Write the hash first: if the index write
+		// fails, the hash is never listed and expires with its TTL.
+		if _, err := s.rc.TxPipelined(ctx, writeJob); err != nil {
+			return err
+		}
+		if _, err := s.rc.TxPipelined(ctx, writeIndex); err != nil {
+			return err
+		}
+	} else if _, err := s.rc.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		_ = writeJob(pipe)
+		return writeIndex(pipe)
+	}); err != nil {
 		return err
 	}
 	s.publishJob(ctx, j) // a job coming into existence is a state transition
@@ -241,7 +274,7 @@ func (s *Store) Create(ctx context.Context, j *Job) error {
 
 // Get loads one job.
 func (s *Store) Get(ctx context.Context, id string) (*Job, error) {
-	m, err := s.rc.HGetAll(ctx, jobKey(id)).Result()
+	m, err := s.rc.HGetAll(ctx, s.keys.job(id)).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +294,7 @@ func (s *Store) List(ctx context.Context, limit int) ([]*Job, error) {
 	pipe := s.rc.Pipeline()
 	cmds := make([]*redis.MapStringStringCmd, len(ids))
 	for i, id := range ids {
-		cmds[i] = pipe.HGetAll(ctx, jobKey(id))
+		cmds[i] = pipe.HGetAll(ctx, s.keys.job(id))
 	}
 	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
 		return nil, err
@@ -281,7 +314,7 @@ func (s *Store) List(ctx context.Context, limit int) ([]*Job, error) {
 
 // Sample returns the job's preview sample rows.
 func (s *Store) Sample(ctx context.Context, id string) ([]SampleRow, error) {
-	raw, err := s.rc.LRange(ctx, sampleKey(id), 0, sampleSize-1).Result()
+	raw, err := s.rc.LRange(ctx, s.keys.sample(id), 0, sampleSize-1).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -302,8 +335,8 @@ func (s *Store) Failures(ctx context.Context, id string, offset, limit int64) ([
 		limit = 100
 	}
 	pipe := s.rc.Pipeline()
-	lenCmd := pipe.LLen(ctx, failuresKey(id))
-	pageCmd := pipe.LRange(ctx, failuresKey(id), offset, offset+limit-1)
+	lenCmd := pipe.LLen(ctx, s.keys.failures(id))
+	pageCmd := pipe.LRange(ctx, s.keys.failures(id), offset, offset+limit-1)
 	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
 		return nil, 0, err
 	}
@@ -321,12 +354,12 @@ func (s *Store) Failures(ctx context.Context, id string, offset, limit int64) ([
 
 // CandidateCount returns how many candidate refs enumeration has persisted.
 func (s *Store) CandidateCount(ctx context.Context, id string) (int64, error) {
-	return s.rc.LLen(ctx, candidatesKey(id)).Result()
+	return s.rc.LLen(ctx, s.keys.candidates(id)).Result()
 }
 
 // Candidates returns one page of candidate refs as (queue, taskID) pairs.
 func (s *Store) Candidates(ctx context.Context, id string, offset, limit int64) ([][2]string, error) {
-	raw, err := s.rc.LRange(ctx, candidatesKey(id), offset, offset+limit-1).Result()
+	raw, err := s.rc.LRange(ctx, s.keys.candidates(id), offset, offset+limit-1).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +478,7 @@ func (s *Store) casState(ctx context.Context, id, expectedStates string, fields 
 	for f, v := range fields {
 		args = append(args, f, v)
 	}
-	n, err := casStateScript.Run(ctx, s.rc, []string{jobKey(id)}, args...).Int()
+	n, err := casStateScript.Run(ctx, s.rc, []string{s.keys.job(id)}, args...).Int()
 	if err != nil {
 		return false, err
 	}
@@ -480,7 +513,7 @@ func (s *Store) RequestCancel(ctx context.Context, id string) (*Job, error) {
 		// State moved (execute/resume won): deliver the cancel as a ctl
 		// request to whichever runner now works it.
 	}
-	if err := s.rc.HSet(ctx, jobKey(id), "ctl", CtlCancel).Err(); err != nil {
+	if err := s.rc.HSet(ctx, s.keys.job(id), "ctl", CtlCancel).Err(); err != nil {
 		return nil, err
 	}
 	return s.getAndPublish(ctx, id)
@@ -495,7 +528,7 @@ func (s *Store) RequestPause(ctx context.Context, id string) (*Job, error) {
 	if j.State != StateRunning && j.State != StatePreviewing {
 		return nil, fmt.Errorf("%w: state=%s", ErrWrongState, j.State)
 	}
-	if err := s.rc.HSet(ctx, jobKey(id), "ctl", CtlPause).Err(); err != nil {
+	if err := s.rc.HSet(ctx, s.keys.job(id), "ctl", CtlPause).Err(); err != nil {
 		return nil, err
 	}
 	return s.getAndPublish(ctx, id)
@@ -520,7 +553,7 @@ func (s *Store) RequestResume(ctx context.Context, id string) (*Job, error) {
 			fields["state"] = string(StatePreviewing)
 		}
 	}
-	if err := s.rc.HSet(ctx, jobKey(id), fields).Err(); err != nil {
+	if err := s.rc.HSet(ctx, s.keys.job(id), fields).Err(); err != nil {
 		return nil, err
 	}
 	return s.getAndPublish(ctx, id)
@@ -559,7 +592,7 @@ return 0`)
 // must present.
 func (s *Store) Claim(ctx context.Context, id, instanceID string, ttl time.Duration) (int64, error) {
 	n, err := claimScript.Run(ctx, s.rc,
-		[]string{leaseKey(id), jobKey(id)}, instanceID, ttl.Milliseconds()).Int64()
+		[]string{s.keys.lease(id), s.keys.job(id)}, instanceID, ttl.Milliseconds()).Int64()
 	if err != nil {
 		return 0, err
 	}
@@ -569,7 +602,7 @@ func (s *Store) Claim(ctx context.Context, id, instanceID string, ttl time.Durat
 // RenewClaim extends the lease; false (nil error) means the lease was lost.
 func (s *Store) RenewClaim(ctx context.Context, id, instanceID string, ttl time.Duration) (bool, error) {
 	n, err := renewClaimScript.Run(ctx, s.rc,
-		[]string{leaseKey(id)}, instanceID, ttl.Milliseconds()).Int()
+		[]string{s.keys.lease(id)}, instanceID, ttl.Milliseconds()).Int()
 	if err != nil {
 		return false, err
 	}
@@ -578,7 +611,7 @@ func (s *Store) RenewClaim(ctx context.Context, id, instanceID string, ttl time.
 
 // ReleaseClaim gives the lease up (best-effort; TTL is the backstop).
 func (s *Store) ReleaseClaim(ctx context.Context, id, instanceID string) error {
-	return releaseClaimScript.Run(ctx, s.rc, []string{leaseKey(id)}, instanceID).Err()
+	return releaseClaimScript.Run(ctx, s.rc, []string{s.keys.lease(id)}, instanceID).Err()
 }
 
 // progressScript is the fence-guarded batch write (§5.13: "every batch write
@@ -673,7 +706,7 @@ func (s *Store) WriteProgress(ctx context.Context, id string, token int64, w Pro
 		args = append(args, string(b))
 	}
 	n, err := progressScript.Run(ctx, s.rc,
-		[]string{jobKey(id), candidatesKey(id), sampleKey(id), failuresKey(id)}, args...).Int()
+		[]string{s.keys.job(id), s.keys.candidates(id), s.keys.sample(id), s.keys.failures(id)}, args...).Int()
 	if err != nil {
 		return false, err
 	}
@@ -707,7 +740,7 @@ return 1`)
 
 // CompletePreview marks enumeration finished (fence-guarded).
 func (s *Store) CompletePreview(ctx context.Context, id string, token int64) (bool, error) {
-	n, err := completePreviewScript.Run(ctx, s.rc, []string{jobKey(id)},
+	n, err := completePreviewScript.Run(ctx, s.rc, []string{s.keys.job(id)},
 		strconv.FormatInt(token, 10), fmtTime(time.Now())).Int()
 	if err != nil {
 		return false, err
@@ -826,5 +859,5 @@ func (s *Store) ReadAudit(ctx context.Context, limit int64) ([]AuditEntry, error
 // preview is abandoned for exceeding the candidate cap, so a fleet-wide
 // scope cannot pin gigabytes of refs in Redis for the full jobTTL.
 func (s *Store) DropCandidates(ctx context.Context, id string) error {
-	return s.rc.Del(ctx, candidatesKey(id)).Err()
+	return s.rc.Del(ctx, s.keys.candidates(id)).Err()
 }

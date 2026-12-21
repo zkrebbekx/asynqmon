@@ -391,13 +391,15 @@ func splitList(s string) []string {
 }
 
 // clusterGateNotice is logged once when --redis-cluster-nodes forces the
-// write features off.
-const clusterGateNotice = "redis cluster: the console's write features (fleet stats, error index, hygiene reports, bulk jobs) are unavailable on Redis Cluster in this version; StatsDisabled, ErrorIndexDisabled, HygieneDisabled, and JobsDisabled are forced on"
+// fenced write features off.
+const clusterGateNotice = "redis cluster: fleet stats, the error index and hygiene reports are unavailable on Redis Cluster in this version; StatsDisabled, ErrorIndexDisabled and HygieneDisabled are forced on. Bulk jobs stay available"
 
 // buildOptions converts the config into asynqmon.Options. When
-// --redis-cluster-nodes is set, the background writers are forced off: their
-// fenced Lua batches touch keys outside the declared KEYS, which Redis
-// Cluster rejects. The gate logs clusterGateNotice once.
+// --redis-cluster-nodes is set, the stats, error-index and hygiene writers
+// are forced off: their fenced Lua batches touch keys outside the declared
+// KEYS, which Redis Cluster rejects. Bulk jobs stay on, because every job
+// script touches only keys that share the job's hash tag. The gate logs
+// clusterGateNotice once.
 func buildOptions(cfg *Config, redisConnOpt asynq.RedisConnOpt) asynqmon.Options {
 	opts := asynqmon.Options{
 		RedisConnOpt:     redisConnOpt,
@@ -449,7 +451,6 @@ func buildOptions(cfg *Config, redisConnOpt asynq.RedisConnOpt) asynqmon.Options
 		opts.StatsDisabled = true
 		opts.ErrorIndexDisabled = true
 		opts.HygieneDisabled = true
-		opts.JobsDisabled = true
 		log.Print(clusterGateNotice)
 	}
 	return opts
