@@ -127,6 +127,17 @@ guidance for the move is in [docs/UPGRADING.md](docs/UPGRADING.md).
     outcomes and keeps records for 24 hours, not 7 days. Records written
     under the old defaults expire on their own.
 
+## [0.11.1] - 2026-12-21
+
+### Security
+
+- (build): The Go toolchain moves from 1.26.10 to 1.26.12, in `go.mod` and in the Dockerfile builder image. Four standard-library advisories in `net/http` clear (GO-2026-6859, -7049, -7051, -7052). govulncheck reached them from the HTTP handlers and the webhook client, so CI failed on every pull request
+- (pkg): `golang.org/x/net` moves from 0.57.0 to 0.65.0
+
+### Changed
+
+- (ui): `react-router` and `react-router-dom` take their pending 7.x updates, and `vite` moves to 8.4.4 (development scope). The embedded UI build is regenerated
+
 ## [0.11.0] - 2026-11-09
 
 ### Added
