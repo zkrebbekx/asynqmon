@@ -271,8 +271,11 @@ export default function TasksView() {
 
   // ---------- bulk-job modal (§4.3, pre-scoped to this queue) ----------
   const [bulk, setBulk] = useState<BulkTarget | null>(null);
+  const openBulk = (target: BulkTarget) => {
+    setBulk(target);
+  };
   const onClusterVerb = (verb: JobMutationVerb, state: "retry" | "archived", signature: string) =>
-    setBulk({ verb, state, aql: `error~${quoteAqlValue(signature)}` });
+    openBulk({ verb, state, aql: `error~${quoteAqlValue(signature)}` });
 
   const countLabel = (t: WorkspaceTab): string => {
     if (t === "attention") return "";
@@ -393,7 +396,7 @@ export default function TasksView() {
               healthySentence={healthySummary(fleetRow, history, nowMs)}
               nowMs={nowMs}
               onOpenTab={(state: FocusState) => openTab(state)}
-              onPaceRetries={() => setBulk({ verb: "run", state: "retry" })}
+              onPaceRetries={() => openBulk({ verb: "run", state: "retry" })}
             />
           )}
           {tab === "active" && (
@@ -401,7 +404,7 @@ export default function TasksView() {
               key={queue}
               queue={queue}
               totalTaskCount={counts?.active ?? 0}
-              onWholeScopeVerb={(verb) => setBulk({ verb, state: "active" })}
+              onWholeScopeVerb={(verb) => openBulk({ verb, state: "active" })}
             />
           )}
           {tab === "pending" && (
@@ -409,7 +412,7 @@ export default function TasksView() {
               key={queue}
               queue={queue}
               totalTaskCount={counts?.pending ?? 0}
-              onWholeScopeVerb={(verb) => setBulk({ verb, state: "pending" })}
+              onWholeScopeVerb={(verb) => openBulk({ verb, state: "pending" })}
             />
           )}
           {tab === "aggregating" && (
@@ -420,7 +423,7 @@ export default function TasksView() {
               key={queue}
               queue={queue}
               totalTaskCount={counts?.scheduled ?? 0}
-              onWholeScopeVerb={(verb) => setBulk({ verb, state: "scheduled" })}
+              onWholeScopeVerb={(verb) => openBulk({ verb, state: "scheduled" })}
             />
           )}
           {tab === "retry" && (
@@ -428,7 +431,7 @@ export default function TasksView() {
               key={queue}
               queue={queue}
               totalTaskCount={counts?.retry ?? 0}
-              onWholeScopeVerb={(verb) => setBulk({ verb, state: "retry" })}
+              onWholeScopeVerb={(verb) => openBulk({ verb, state: "retry" })}
             />
           )}
           {tab === "archived" && (
@@ -436,7 +439,7 @@ export default function TasksView() {
               key={queue}
               queue={queue}
               totalTaskCount={counts?.archived ?? 0}
-              onWholeScopeVerb={(verb) => setBulk({ verb, state: "archived" })}
+              onWholeScopeVerb={(verb) => openBulk({ verb, state: "archived" })}
             />
           )}
           {tab === "completed" && (
@@ -444,7 +447,7 @@ export default function TasksView() {
               key={queue}
               queue={queue}
               totalTaskCount={counts?.completed ?? 0}
-              onWholeScopeVerb={(verb) => setBulk({ verb, state: "completed" })}
+              onWholeScopeVerb={(verb) => openBulk({ verb, state: "completed" })}
             />
           )}
         </div>

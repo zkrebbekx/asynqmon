@@ -152,14 +152,14 @@ type fieldSpec struct {
 	backing string
 }
 
-var allStates []string // nil sentinel expanded lazily
-
 var fieldSpecs = map[string]fieldSpec{
 	"queue":   {ops: []Op{OpEq}, kind: kindString, backing: "matches the queue name"},
 	"type":    {ops: []Op{OpEq, OpSub}, kind: kindString, scan: true, backing: "matches the task type (msg decode)"},
 	"id":      {ops: []Op{OpEq}, kind: kindString, scan: true, backing: "matches the task id"},
 	"payload": {ops: []Op{OpSub}, kind: kindString, scan: true, backing: "substring-matches the raw payload (msg decode)"},
-	"meta":    {ops: []Op{OpEq}, kind: kindString, scan: true, backing: "matches a top-level JSON payload key (msg decode)"},
+	"meta": {ops: []Op{OpEq}, kind: kindString, scan: true,
+		backing: "matches a top-level JSON payload key (msg decode); numbers compare numerically (10 = 10.0 = 1e1), " +
+			"but an integer beyond 2^53 cannot match exactly because the payload decodes to float64"},
 	"retries": {
 		ops:    []Op{OpGe, OpLt, OpEq},
 		states: []string{"pending", "active", "scheduled", "retry", "archived", "aggregating"},
@@ -173,10 +173,13 @@ var fieldSpecs = map[string]fieldSpec{
 		backing: "matches msg.ErrorMsg (the last error only), which asynq stores only for retry and archived tasks",
 	},
 	"pending_age": {
-		ops:    []Op{OpGt},
+		// OpEq accepts only the literal `unknown` (review #48).
+		ops:    []Op{OpGt, OpEq},
 		states: []string{"pending"},
 		kind:   kindDuration, scan: true, env: true,
-		backing: "reads the pending_since hash field, which exists only while a task is pending (asynq deletes it on dequeue)",
+		backing: "reads the pending_since hash field, which exists only while a task is pending (asynq deletes it on dequeue) " +
+			"and which asynq writes on Enqueue and scheduler forwarding only: a task re-run through RunTask or RunAll, or requeued by a worker shutdown, " +
+			"has no record and is not evaluated by pending_age> — list such tasks with pending_age=unknown",
 	},
 	"running": {
 		ops:    []Op{OpGt},
@@ -191,15 +194,15 @@ var fieldSpecs = map[string]fieldSpec{
 		backing: "reads live WorkerInfo.Started/Deadline, which exist only for active tasks",
 	},
 	"next_run": {
-		ops:    []Op{OpLt, OpGt},
-		states: []string{"scheduled", "retry"},
-		kind:   kindTimeOrDur,
+		ops:     []Op{OpLt, OpGt},
+		states:  []string{"scheduled", "retry"},
+		kind:    kindTimeOrDur,
 		backing: "reads the zset score (next run time), which exists only for scheduled and retry tasks",
 	},
 	"past_due": {
-		ops:    nil,
-		states: []string{"scheduled", "retry"},
-		kind:   kindFlag,
+		ops:     nil,
+		states:  []string{"scheduled", "retry"},
+		kind:    kindFlag,
 		backing: "reads the zset score (next run time), which exists only for scheduled and retry tasks",
 	},
 	"failed_after": {
@@ -215,21 +218,21 @@ var fieldSpecs = map[string]fieldSpec{
 		backing: "reads msg.LastFailedAt, which asynq stores only for retry and archived tasks",
 	},
 	"died": {
-		ops:    []Op{OpGt},
-		states: []string{"archived"},
-		kind:   kindDuration,
+		ops:     []Op{OpGt},
+		states:  []string{"archived"},
+		kind:    kindDuration,
 		backing: "reads the archived zset score (died-at), which exists only for archived tasks",
 	},
 	"expires": {
-		ops:    []Op{OpLt},
-		states: []string{"completed"},
-		kind:   kindTimeOrDur,
+		ops:     []Op{OpLt},
+		states:  []string{"completed"},
+		kind:    kindTimeOrDur,
 		backing: "reads the completed zset score (expire-at), which exists only for completed tasks",
 	},
 	"group": {
-		ops:    []Op{OpEq},
-		states: []string{"aggregating"},
-		kind:   kindString,
+		ops:     []Op{OpEq},
+		states:  []string{"aggregating"},
+		kind:    kindString,
 		backing: "matches the aggregation group, which exists only for aggregating tasks",
 	},
 	"group_age": {
@@ -441,7 +444,7 @@ func parseClause(t token) (*Clause, *ParseError) {
 
 	spec, known := fieldSpecs[name]
 	if !known {
-		return nil, unknownFieldError(field, value, t.pos)
+		return nil, unknownFieldError(field, value, text, t.pos)
 	}
 	if spec.kind == kindFlag {
 		return nil, &ParseError{
@@ -453,7 +456,7 @@ func parseClause(t token) (*Clause, *ParseError) {
 		return nil, &ParseError{
 			Msg:  fmt.Sprintf("`%s` does not support `%s`", field, op),
 			Pos:  t.pos,
-			Hint: fmt.Sprintf("supported: %s", opsLabel(field, spec)),
+			Hint: fmt.Sprintf("supported: %s; %s", opsLabel(field, spec), literalQuoteHint(text)),
 		}
 	}
 	if value == "" {
@@ -531,7 +534,23 @@ func unquote(s string) string {
 // unknownFieldError implements the §3.4 special case: an unknown field whose
 // value (or name) is time-shaped gets the no-enqueue-timestamp explanation
 // and the supported-ages catalog, verbatim.
-func unknownFieldError(field, value string, pos int) *ParseError {
+// literalQuoteHint tells the operator how to search a clause-shaped token
+// as plain text: a quoted token is free text, never a clause (#54.1).
+func literalQuoteHint(text string) string {
+	return fmt.Sprintf("to search this text literally, quote it: %q", text)
+}
+
+func upperFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// unknownFieldError explains an unknown field. text is the whole offending
+// token; every hint ends with the literal-quote advice because a bare token
+// such as user=42 is most often free text that happens to contain =.
+func unknownFieldError(field, value, text string, pos int) *ParseError {
 	timeShaped := enqueuedAliases[field]
 	if !timeShaped {
 		if _, ok := parseDur(strings.TrimPrefix(value, "-")); ok {
@@ -545,7 +564,7 @@ func unknownFieldError(field, value string, pos int) *ParseError {
 		if enqueuedAliases[field] {
 			msg = "asynq stores no enqueue timestamp"
 		}
-		return &ParseError{Msg: msg, Pos: pos, Hint: supportedAgesHint}
+		return &ParseError{Msg: msg, Pos: pos, Hint: supportedAgesHint + " " + upperFirst(literalQuoteHint(text))}
 	}
 	known := make([]string, 0, len(fieldSpecs))
 	for name := range fieldSpecs {
@@ -558,7 +577,7 @@ func unknownFieldError(field, value string, pos int) *ParseError {
 	return &ParseError{
 		Msg:  fmt.Sprintf("unknown field `%s`", field),
 		Pos:  pos,
-		Hint: "known fields: " + strings.Join(known, ", "),
+		Hint: "known fields: " + strings.Join(known, ", ") + "; " + literalQuoteHint(text),
 	}
 }
 
@@ -610,6 +629,18 @@ func parseValue(c *Clause, spec fieldSpec, valuePos int) *ParseError {
 		c.Num = n
 		return nil
 	case kindDuration:
+		if c.Op == OpEq {
+			// Only pending_age allows `=`, and only with the literal
+			// `unknown` (no pending_since record, review #48).
+			if c.Value != "unknown" {
+				return &ParseError{
+					Msg:  fmt.Sprintf("`%s=` accepts only `unknown`, got %q", c.Field, c.Value),
+					Pos:  valuePos,
+					Hint: fmt.Sprintf("write `%s>2h` for an age, or `%s=unknown` for tasks with no queued-at record", c.Field, c.Field),
+				}
+			}
+			return nil
+		}
 		d, ok := parseDur(c.Value)
 		if !ok {
 			return &ParseError{
@@ -630,8 +661,8 @@ func parseValue(c *Clause, spec fieldSpec, valuePos int) *ParseError {
 			return nil
 		}
 		return &ParseError{
-			Msg: fmt.Sprintf("`%s` needs a duration (5m, 2h, 7d) or an RFC3339 time, got %q", c.Field, c.Value),
-			Pos: valuePos,
+			Msg:  fmt.Sprintf("`%s` needs a duration (5m, 2h, 7d) or an RFC3339 time, got %q", c.Field, c.Value),
+			Pos:  valuePos,
 			Hint: fmt.Sprintf("write `%s%s2h` or `%s%s2026-07-25T00:00:00Z`", c.Field, c.Op, c.Field, c.Op),
 		}
 	}

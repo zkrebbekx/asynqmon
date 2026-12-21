@@ -14,7 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	. "github.com/smartystreets/goconvey/convey"
 
-	"github.com/hibiken/asynqmon/jobs"
+	"github.com/zkrebbekx/asynqmon/jobs"
 )
 
 // ****************************************************************************
@@ -35,8 +35,7 @@ import (
 // ****************************************************************************
 
 const (
-	jobsTestRedisAddr = "127.0.0.1:6379"
-	jobsTestRedisDB   = 12
+	jobsTestRedisDB = 12
 )
 
 type jobsTestEnv struct {
@@ -563,7 +562,17 @@ func TestJobsIdentityChain(t *testing.T) {
 				r.SetBasicAuth("mira", "pw")
 			})
 
-			Convey("Then the header is ignored and basic-auth wins", func() {
+			Convey("Then both the header and the unverified basic-auth user are ignored (#32)", func() {
+				So(w.Code, ShouldEqual, http.StatusCreated)
+				So(actorOf(w), ShouldStartWith, "anonymous@")
+			})
+		})
+
+		Convey("When the operator opts in to the basic-auth username", func() {
+			router := env.newRouter(Options{TrustBasicAuthUser: true})
+			w := createWith(router, func(r *http.Request) { r.SetBasicAuth("mira", "pw") })
+
+			Convey("Then basic-auth names the actor", func() {
 				So(w.Code, ShouldEqual, http.StatusCreated)
 				So(actorOf(w), ShouldEqual, "mira")
 			})
@@ -626,7 +635,8 @@ func TestJobJSONContract(t *testing.T) {
 					"id", "verb", "scope", "phase", "state", "throttle", "reason", "actor",
 					"counts", "cost_class", "cost_list_len", "preview_complete",
 					"proceed_on_partial", "created_at", "started_at", "finished_at",
-					"fence", "error", "failures_overflow", "ctl_pending",
+					"preview_completed_at", "fence", "error", "failures_overflow",
+					"ctl_pending",
 				} {
 					_, ok := body[key]
 					So(ok, ShouldBeTrue)
@@ -746,3 +756,5 @@ func TestBulkJobPauseParksUnclaimed(t *testing.T) {
 		})
 	})
 }
+
+var jobsTestRedisAddr = testRedisAddrFromEnv()

@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/hibiken/asynqmon/stats"
+	"github.com/zkrebbekx/asynqmon/stats"
 )
 
 // ****************************************************************************
@@ -46,8 +46,10 @@ type fleetCoverage struct {
 	RefreshedPct5m float64 `json:"refreshed_pct_5m"`
 	// UpdatedAt is when the fleet aggregate was last swept (RFC3339).
 	UpdatedAt string `json:"updated_at"`
-	// Source is "local" (in-process, sweeping replica) or "cache" (shared
-	// Redis cache).
+	// Source is "local" (in-process copy on the replica holding the
+	// sweeper lease), "cache" (the shared Redis cache), or "stale-cache"
+	// (this replica's last cache read, served with its original
+	// updated_at while the shared cache is gone).
 	Source string `json:"source"`
 
 	// Phase-12 governor stamp (additive; §3.1 tile stamps + §3.12 health):
@@ -376,11 +378,6 @@ func newFleetQueuesHandlerFunc(engine *stats.Engine, tracker *stats.ViewTracker)
 			}
 		}
 		filter := stats.ParseFilter(q.Get("f"))
-		if tracker != nil {
-			for _, name := range filter.ExactNames() {
-				tracker.MarkViewed(r.Context(), name)
-			}
-		}
 
 		res, ok := readStats(w, r, engine)
 		if !ok {
@@ -417,6 +414,14 @@ func newFleetQueuesHandlerFunc(engine *stats.Engine, tracker *stats.ViewTracker)
 		if end < len(matched) {
 			next := end
 			resp.NextCursor = &next
+		}
+		// Record the views only now, on the answer path: marking before the
+		// validations let any GET write an arbitrary name into the shared
+		// asynqmon:viewed zset (#33).
+		if tracker != nil {
+			for _, name := range filter.ExactNames() {
+				tracker.MarkViewed(r.Context(), name)
+			}
 		}
 		writeResponseJSON(w, resp)
 	}

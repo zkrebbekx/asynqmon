@@ -18,8 +18,10 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/hibiken/asynqmon/internal/leasefence"
-	"github.com/hibiken/asynqmon/stats"
+	"github.com/zkrebbekx/asynqmon/internal/leasefence"
+	"github.com/zkrebbekx/asynqmon/internal/loglimit"
+	"github.com/zkrebbekx/asynqmon/internal/safego"
+	"github.com/zkrebbekx/asynqmon/stats"
 )
 
 // ****************************************************************************
@@ -95,6 +97,10 @@ type Engine struct {
 
 	holding int32 // atomic; 1 while this replica holds the scheduler lease
 
+	// errLog rate-limits the repeated lease-failure lines (acquire and
+	// renewal, each under its own key).
+	errLog *loglimit.Limiter
+
 	// fence is the shared lease+fencing-token helper (§5.13, phase 12);
 	// token is minted at acquisition (atomic; 0 while not holding). The
 	// SCHEDULED report persist CASes on it; Run-now writes unfenced.
@@ -102,8 +108,12 @@ type Engine struct {
 	token int64 // atomic
 
 	// runMu serializes report generation on this replica: a scheduled pass
-	// and a Run-now must not interleave their bounded read bursts.
+	// and a Run-now must not interleave their bounded read bursts. It is
+	// released before the webhook delivery.
 	runMu sync.Mutex
+
+	// webhookWG tracks in-flight webhook deliveries so Stop waits for them.
+	webhookWG sync.WaitGroup
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -143,13 +153,14 @@ func NewEngine(cfg Config) *Engine {
 		hc = &http.Client{Timeout: webhookTimeout}
 	}
 	return &Engine{
-		cfg:   cfg,
-		rc:    cfg.RedisClient,
-		insp:  cfg.Inspector,
-		http:  hc,
-		now:   cfg.Now,
-		logf:  logf,
-		fence: newSchedulerFence(cfg.RedisClient),
+		cfg:    cfg,
+		rc:     cfg.RedisClient,
+		insp:   cfg.Inspector,
+		http:   hc,
+		now:    cfg.Now,
+		logf:   logf,
+		errLog: loglimit.New(cfg.Now),
+		fence:  newSchedulerFence(cfg.RedisClient),
 	}
 }
 
@@ -176,8 +187,8 @@ func (e *Engine) Start(ctx context.Context) {
 	e.started = true
 	ctx, e.cancel = context.WithCancel(ctx)
 	e.wg.Add(2)
-	go e.leaseLoop(ctx)
-	go e.tickLoop(ctx)
+	safego.GoLoop(ctx, "hygiene: lease loop", e.wg.Done, func() { e.leaseLoop(ctx) })
+	safego.GoLoop(ctx, "hygiene: tick loop", e.wg.Done, func() { e.tickLoop(ctx) })
 }
 
 // Stop cancels both loops, waits for them, and best-effort releases the
@@ -194,6 +205,7 @@ func (e *Engine) Stop() {
 
 	cancel()
 	e.wg.Wait()
+	e.webhookWG.Wait()
 
 	if atomic.LoadInt32(&e.holding) == 1 {
 		ctx, cancelRelease := context.WithTimeout(context.Background(), 2*time.Second)
@@ -212,8 +224,10 @@ func (e *Engine) LeaseHeld() bool { return atomic.LoadInt32(&e.holding) == 1 }
 // InstanceID returns this replica's lease identity.
 func (e *Engine) InstanceID() string { return e.cfg.InstanceID }
 
+// leaseLoop renews or acquires the lease until ctx is done.
+// safego.GoLoop owns the WaitGroup slot and restarts the loop after a
+// panic, so the loop must not call Done itself.
 func (e *Engine) leaseLoop(ctx context.Context) {
-	defer e.wg.Done()
 	ticker := time.NewTicker(e.cfg.LeaseTTL / 3)
 	defer ticker.Stop()
 	for {
@@ -226,12 +240,30 @@ func (e *Engine) leaseLoop(ctx context.Context) {
 	}
 }
 
+// Log keys and prefixes for the rate-limited lease failures. A Redis ACL
+// user without write permission never acquires the lease, so the acquire
+// fails on every tick forever: three roles at a 5-second tick printed about
+// 51,000 identical lines a day. The limiter keeps the first line verbatim,
+// then prints one line a minute, then one recovery line. The acquire and the
+// renewal use separate keys, so one failure never masks the other.
+const (
+	leaseAcquireLogKey    = "lease-acquire"
+	leaseAcquireLogPrefix = "asynqmon: hygiene: acquiring scheduler lease"
+	leaseRenewLogKey      = "lease-renew"
+	leaseRenewLogPrefix   = "asynqmon: hygiene: renewing scheduler lease"
+)
+
 func (e *Engine) leaseTick(ctx context.Context) {
 	if atomic.LoadInt32(&e.holding) == 1 {
 		ok, err := e.fence.Renew(ctx, e.cfg.InstanceID, e.cfg.LeaseTTL)
+		if err == nil {
+			// The call reached Redis, so the renewal is healthy again. This
+			// clears the failure state and prints the recovery line once.
+			e.errLog.Report(e.logf, leaseRenewLogKey, leaseRenewLogPrefix, nil)
+		}
 		if err != nil || !ok {
 			if err != nil && ctx.Err() == nil {
-				e.logf("asynqmon: hygiene: renewing scheduler lease: %v", err)
+				e.errLog.Report(e.logf, leaseRenewLogKey, leaseRenewLogPrefix, err)
 			} else if !ok {
 				e.logf("asynqmon: hygiene: scheduler lease lost; standing by")
 			}
@@ -243,10 +275,13 @@ func (e *Engine) leaseTick(ctx context.Context) {
 	token, err := e.fence.Acquire(ctx, e.cfg.InstanceID, e.cfg.LeaseTTL)
 	if err != nil {
 		if ctx.Err() == nil {
-			e.logf("asynqmon: hygiene: acquiring scheduler lease: %v", err)
+			e.errLog.Report(e.logf, leaseAcquireLogKey, leaseAcquireLogPrefix, err)
 		}
 		return
 	}
+	// The acquire reached Redis. Token 0 only means another replica holds
+	// the lease, which is not a failure.
+	e.errLog.Report(e.logf, leaseAcquireLogKey, leaseAcquireLogPrefix, nil)
 	if token > 0 {
 		atomic.StoreInt64(&e.token, token)
 		atomic.StoreInt32(&e.holding, 1)
@@ -254,8 +289,11 @@ func (e *Engine) leaseTick(ctx context.Context) {
 	}
 }
 
+// tickLoop runs one schedule pass per tick while this replica holds the
+// lease.
+// safego.GoLoop owns the WaitGroup slot and restarts the loop after a
+// panic, so the loop must not call Done itself.
 func (e *Engine) tickLoop(ctx context.Context) {
-	defer e.wg.Done()
 	ticker := time.NewTicker(e.cfg.TickInterval)
 	defer ticker.Stop()
 	for {
@@ -302,9 +340,12 @@ func (e *Engine) SchedulePass(ctx context.Context) error {
 		}
 		if _, err := e.run(ctx, kind, token); err != nil {
 			if errors.Is(err, ErrSuperseded) {
-				// Stand down: a newer scheduler owns the cadence now.
-				atomic.StoreInt32(&e.holding, 0)
-				atomic.StoreInt64(&e.token, 0)
+				// Stand down: a newer scheduler owns the cadence now. The
+				// guard skips the stand-down when this pass's token is
+				// older than the token the replica holds now (#52.1) — the
+				// replica re-acquired the lease mid-pass, so the rejection
+				// is stale.
+				leasefence.StandDown(&e.token, &e.holding, token)
 				return err
 			}
 			// One report failing (e.g. stats not ready) must not starve the
@@ -330,7 +371,14 @@ func (e *Engine) run(ctx context.Context, kind string, token int64) (*Report, er
 		return nil, fmt.Errorf("unknown hygiene report kind %q", kind)
 	}
 	e.runMu.Lock()
-	defer e.runMu.Unlock()
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			e.runMu.Unlock()
+		}
+	}
+	defer unlock()
 
 	now := e.now()
 	rep := &Report{Kind: kind, GeneratedAt: now}
@@ -381,7 +429,19 @@ func (e *Engine) run(ctx context.Context, kind string, token int64) (*Report, er
 	if !ok {
 		return nil, ErrSuperseded
 	}
-	e.deliverWebhook(rep)
+	// Release the generation lock BEFORE the webhook: delivery has a 10s
+	// timeout, and holding runMu across it blocked every scheduled pass and
+	// every other Run-now for that long. Delivery runs in its own goroutine
+	// so the Run-now response never waits for a slow endpoint either; Stop
+	// waits for in-flight deliveries.
+	unlock()
+	if e.cfg.WebhookURL != "" {
+		e.webhookWG.Add(1)
+		safego.Go("hygiene: webhook delivery", func() {
+			defer e.webhookWG.Done()
+			e.deliverWebhook(rep)
+		})
+	}
 	return rep, nil
 }
 
@@ -401,8 +461,13 @@ func (e *Engine) readSnapshots(ctx context.Context) ([]*stats.QueueSnapshot, tim
 // deliverWebhook POSTs the report JSON. Best-effort: one attempt, bounded
 // timeout, failures logged — NO retries in v1 (documented on Options); a
 // missed delivery is recoverable because the report stays readable in-UI.
-// Synchronous by design: generation is already off the request hot path for
-// scheduled runs, and Run-now callers get delivery-before-response.
+// The caller runs it in its own goroutine, after releasing runMu: a slow
+// endpoint must not serialize report generation (#53).
+//
+// WaitForWebhooks blocks until every in-flight delivery finished. Exported
+// for tests; production waits through Stop.
+func (e *Engine) WaitForWebhooks() { e.webhookWG.Wait() }
+
 func (e *Engine) deliverWebhook(rep *Report) {
 	if e.cfg.WebhookURL == "" {
 		return

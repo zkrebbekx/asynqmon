@@ -3,15 +3,16 @@ package asynqmon
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/hibiken/asynqmon/errsig"
-	"github.com/hibiken/asynqmon/hygiene"
-	"github.com/hibiken/asynqmon/internal/leasefence"
-	"github.com/hibiken/asynqmon/stats"
+	"github.com/zkrebbekx/asynqmon/errsig"
+	"github.com/zkrebbekx/asynqmon/hygiene"
+	"github.com/zkrebbekx/asynqmon/internal/leasefence"
+	"github.com/zkrebbekx/asynqmon/stats"
 )
 
 // ****************************************************************************
@@ -38,24 +39,32 @@ import (
 // healthzResponse is the GET /healthz probe body (upstream
 // hibiken/asynqmon#276).
 type healthzResponse struct {
-	Status string `json:"status"`          // "ok" | "unavailable"
-	Error  string `json:"error,omitempty"` // redis error when unavailable
+	Status string `json:"status"` // "ok" | "unavailable"
 }
+
+// healthzTimeout is the PING budget of GET /healthz. The Redis client's own
+// read/write timeouts must be at or below it (the binary sets both from
+// --redis-timeout, default 2s), otherwise a hung Redis answers later than
+// the probe budget promises.
+const healthzTimeout = 2 * time.Second
 
 // newHealthzHandlerFunc serves GET /healthz (upstream hibiken/asynqmon#276):
 // a liveness/readiness probe that PINGs redis with a 2-second budget so a
 // hung Redis cannot stall the orchestrator's probe loop. 200 {"status":"ok"}
-// when redis answers, 503 {"status":"unavailable","error":...} otherwise.
+// when redis answers, 503 {"status":"unavailable"} otherwise. The Redis
+// error is logged, never echoed: the probe is reachable outside /api and
+// the raw error carries the Redis address.
 // Registered on the parent router (outside /api): no auth, no read-only
 // filter, no side effects.
 func newHealthzHandlerFunc(rc redis.UniversalClient) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), healthzTimeout)
 		defer cancel()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if err := rc.Ping(ctx).Err(); err != nil {
+			log.Printf("asynqmon: healthz: redis PING failed: %v", err)
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(healthzResponse{Status: "unavailable", Error: err.Error()})
+			_ = json.NewEncoder(w).Encode(healthzResponse{Status: "unavailable"})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(healthzResponse{Status: "ok"})
@@ -120,10 +129,35 @@ type healthStats struct {
 	Series         *healthSeries `json:"series,omitempty"`
 }
 
+// healthErrsig is the error-signature indexer's last-run command spend on
+// THIS replica (holder-local, like LastSweepLocal). The merge phase — the
+// signature reload plus every write of the fenced batch — and the retry
+// sample used to be invisible here (#52.5).
+type healthErrsig struct {
+	// CommandBudget is the configured commands-per-second cap.
+	CommandBudget int `json:"command_budget"`
+
+	// TailCommands is the last archived-tail sweep's total command count;
+	// TailMergeCommands is the merge phase's share; TailBudgetCommands is
+	// the per-sweep allowance; TailAt is when the sweep finished (RFC3339,
+	// empty when this replica never swept).
+	TailCommands       int    `json:"tail_commands"`
+	TailMergeCommands  int    `json:"tail_merge_commands"`
+	TailBudgetCommands int    `json:"tail_budget_commands"`
+	TailAt             string `json:"tail_at,omitempty"`
+
+	// The same numbers for the last retry sample.
+	SampleCommands       int    `json:"sample_commands"`
+	SampleMergeCommands  int    `json:"sample_merge_commands"`
+	SampleBudgetCommands int    `json:"sample_budget_commands"`
+	SampleAt             string `json:"sample_at,omitempty"`
+}
+
 type healthRolesResponse struct {
-	Roles     []healthRole `json:"roles"`
-	Stats     healthStats  `json:"stats"`
-	UpdatedAt string       `json:"updated_at"` // RFC3339, request time
+	Roles     []healthRole  `json:"roles"`
+	Stats     healthStats   `json:"stats"`
+	Errsig    *healthErrsig `json:"errsig,omitempty"`
+	UpdatedAt string        `json:"updated_at"` // RFC3339, request time
 }
 
 // roleSpec joins a leasefence role with its display title and this replica's
@@ -209,9 +243,30 @@ func newHealthRolesHandlerFunc(rc redis.UniversalClient, engine *stats.Engine, i
 			}
 		}
 
+		var es *healthErrsig
+		if indexer != nil {
+			sp := indexer.Spend()
+			es = &healthErrsig{
+				CommandBudget:        sp.Budget,
+				TailCommands:         sp.TailCommands,
+				TailMergeCommands:    sp.TailMergeCommands,
+				TailBudgetCommands:   sp.TailBudget,
+				SampleCommands:       sp.SampleCommands,
+				SampleMergeCommands:  sp.SampleMergeCommands,
+				SampleBudgetCommands: sp.SampleBudget,
+			}
+			if !sp.TailAt.IsZero() {
+				es.TailAt = formatTimeInRFC3339(sp.TailAt)
+			}
+			if !sp.SampleAt.IsZero() {
+				es.SampleAt = formatTimeInRFC3339(sp.SampleAt)
+			}
+		}
+
 		writeResponseJSON(w, healthRolesResponse{
 			Roles:     roles,
 			Stats:     st,
+			Errsig:    es,
 			UpdatedAt: formatTimeInRFC3339(now),
 		})
 	}

@@ -33,6 +33,12 @@ import {
   AqlRejection,
 } from "../lib/aql";
 import { TIME_CHIPS, TimeChip, applyTimeChip, isTimeChipActive, timeChipClause } from "../lib/timechips";
+import {
+  BATCH_SELECTION_THRESHOLD,
+  SELECTION_CONCURRENCY,
+  groupByQueue,
+  runWithConcurrency,
+} from "../lib/selection";
 import { cn, clickableRowClass, clickableRowProps } from "../lib/utils";
 import { useLatestOnly, usePolling } from "../hooks";
 import { useKeymap } from "../hooks/useKeymap";
@@ -78,6 +84,23 @@ const actionFns: Record<State, { run?: ActionFn; archive?: ActionFn; delete?: Ac
   completed: { delete: api.deleteCompletedTask },
 };
 
+// Batch counterparts of actionFns: one POST per queue instead of one
+// request per task. A selection above BATCH_SELECTION_THRESHOLD rows takes
+// this path (review #55.7).
+type BatchActionFn = (qname: string, taskIds: string[]) => Promise<unknown>;
+
+const batchActionFns: Record<State, { run?: BatchActionFn; archive?: BatchActionFn; delete?: BatchActionFn; cancel?: BatchActionFn }> = {
+  active: { cancel: api.batchCancelActiveTasks },
+  pending: { delete: api.batchDeletePendingTasks, archive: api.batchArchivePendingTasks },
+  // Aggregating batch endpoints are scoped by group, not by queue alone, and
+  // the console offers no aggregating verbs — nothing to map.
+  aggregating: {},
+  scheduled: { run: api.batchRunScheduledTasks, archive: api.batchArchiveScheduledTasks, delete: api.batchDeleteScheduledTasks },
+  retry: { run: api.batchRunRetryTasks, archive: api.batchArchiveRetryTasks, delete: api.batchDeleteRetryTasks },
+  archived: { run: api.batchRunArchivedTasks, delete: api.batchDeleteArchivedTasks },
+  completed: { delete: api.batchDeleteCompletedTasks },
+};
+
 // Bulk-on-filter capabilities per state (the backend acts by queue + task id,
 // which works for aggregating tasks even though per-row actions can't).
 // Shared with the ⌘K palette's verb entries (lib/palette).
@@ -106,6 +129,9 @@ interface SearchMeta {
   scanCursor: string;
   candidateEstimate: number;
   scanned: number;
+  // Scanned pending tasks with no queued-at record; `pending_age>` did not
+  // evaluate them (RunTask/RunAll/shutdown requeue write no pending_since).
+  pendingSinceUnknown: number;
 }
 
 export default function TasksGlobalView() {
@@ -177,7 +203,7 @@ export default function TasksGlobalView() {
   const [typeaheadOpen, setTypeaheadOpen] = useState(false);
   const queuePrefix = useMemo(() => {
     const m = /(?:^|\s)queue=(\S*)$/.exec(searchInput);
-    return m ? m[1] : null;
+    return m?.[1] ?? null;
   }, [searchInput]);
   const queueSuggestions = useMemo(() => {
     if (queuePrefix === null) return [];
@@ -199,6 +225,7 @@ export default function TasksGlobalView() {
   const [truncated, setTruncated] = useState(false);
   const [meta, setMeta] = useState<SearchMeta>({
     mode: "legacy", exact: false, cursor: "", scanCursor: "", candidateEstimate: 0, scanned: 0,
+    pendingSinceUnknown: 0,
   });
   const [facets, setFacets] = useState<{ key: string; value: string; count: number }[]>([]);
   const [error, setError] = useState("");
@@ -238,6 +265,7 @@ export default function TasksGlobalView() {
   // feeding the resume cursor; results append below the first window.
   const [extraTasks, setExtraTasks] = useState<TaskInfo[]>([]);
   const [extraScanned, setExtraScanned] = useState(0);
+  const [extraPendingUnknown, setExtraPendingUnknown] = useState(0);
   const [extraMatches, setExtraMatches] = useState(0);
   // null = not continued yet (follow the base response's cursor); "" = done.
   const [contCursor, setContCursor] = useState<string | null>(null);
@@ -273,6 +301,7 @@ export default function TasksGlobalView() {
       // The continuation window belonged to the live scan; drop it.
       setExtraTasks([]);
       setExtraScanned(0);
+      setExtraPendingUnknown(0);
       setExtraMatches(0);
       setContCursor(null);
     } else if (j.state === "failed") {
@@ -379,6 +408,7 @@ export default function TasksGlobalView() {
         scanCursor: resp.scan_cursor ?? "",
         candidateEstimate: resp.candidate_estimate ?? 0,
         scanned: resp.scanned ?? 0,
+        pendingSinceUnknown: resp.pending_since_unknown ?? 0,
       });
       setError("");
       setRejection(null);
@@ -490,6 +520,7 @@ export default function TasksGlobalView() {
     setCursorStack([]);
     setExtraTasks([]);
     setExtraScanned(0);
+    setExtraPendingUnknown(0);
     setExtraMatches(0);
     setContCursor(null);
     if (filterMounted.current) setScanJobParam(null);
@@ -571,6 +602,10 @@ export default function TasksGlobalView() {
   const effectiveScanCursor = contCursor ?? meta.scanCursor;
   const scanPartial = meta.mode === "scan" && effectiveScanCursor !== "";
   const scannedTotal = meta.scanned + extraScanned;
+  // Pending tasks the scan could not evaluate for age: asynq records
+  // pending_since on enqueue and scheduler forwarding only, so a task re-run
+  // through Run/Run all, or requeued by a worker shutdown, carries none.
+  const pendingUnknownTotal = meta.pendingSinceUnknown + extraPendingUnknown;
   const continueScan = async () => {
     if (!effectiveScanCursor || continuing) return;
     setContinuing(true);
@@ -584,6 +619,7 @@ export default function TasksGlobalView() {
       });
       setExtraTasks((prev) => [...prev, ...(resp.tasks ?? [])]);
       setExtraScanned((s) => s + (resp.scanned ?? 0));
+      setExtraPendingUnknown((n) => n + (resp.pending_since_unknown ?? 0));
       setExtraMatches((m) => m + (resp.total ?? 0));
       setContCursor(resp.scan_cursor ?? "");
     } catch (e) {
@@ -617,7 +653,7 @@ export default function TasksGlobalView() {
   };
 
   // Which bulk actions are valid for the current state.
-  const bulkActions = bulkCaps[view.state].map((action) => ({
+  const bulkActions = (bulkCaps[view.state] ?? []).map((action) => ({
     action,
     label: action.charAt(0).toUpperCase() + action.slice(1),
   }));
@@ -644,6 +680,8 @@ export default function TasksGlobalView() {
     for (let i = 0; i < a.length; i++) {
       const x = a[i];
       const y = b[i];
+      // Both arrays have the same length here, so both rows exist.
+      if (x === undefined || y === undefined) return false;
       if (
         x.id !== y.id ||
         x.queue !== y.queue ||
@@ -697,7 +735,10 @@ export default function TasksGlobalView() {
     const b = Math.max(selectAnchor.current, idx);
     setSelected((prev) => {
       const next = new Set(prev);
-      for (let i = a; i <= b && i < rows.length; i++) next.add(rowKey(rows[i]));
+      for (let i = a; i <= b && i < rows.length; i++) {
+        const row = rows[i];
+        if (row !== undefined) next.add(rowKey(row));
+      }
       return next;
     });
   };
@@ -745,8 +786,17 @@ export default function TasksGlobalView() {
     const fn = acts[verb];
     if (!fn) return;
     const targets = selectedTasks;
+    // A 100-row selection used to fire 100 concurrent single-task requests.
+    // Above the threshold, send one batch request per queue; below it, cap
+    // the single-task fan-out at SELECTION_CONCURRENCY (review #55.7).
+    const batchFn = batchActionFns[view.state][verb];
     try {
-      await Promise.all(targets.map((t) => fn(t.queue, t.id)));
+      if (batchFn && targets.length > BATCH_SELECTION_THRESHOLD) {
+        const groups = groupByQueue(targets);
+        await runWithConcurrency(groups, SELECTION_CONCURRENCY, (g) => batchFn(g.queue, g.ids));
+      } else {
+        await runWithConcurrency(targets, SELECTION_CONCURRENCY, (t) => fn(t.queue, t.id));
+      }
       setError("");
     } catch (e) {
       setError(toErrorString(e));
@@ -974,6 +1024,27 @@ export default function TasksGlobalView() {
             </div>
           </div>
         )
+      )}
+
+      {/* Queued-at gap (review #48): asynq records pending_since on enqueue
+          and scheduler forwarding only, so a task re-run through Run / Run
+          all, or requeued by a worker shutdown, carries none and no
+          pending_age> query can evaluate it. Say so, and offer the list. */}
+      {pendingUnknownTotal > 0 && (
+        <div data-testid="pending-unknown-note" className="flex flex-wrap items-center gap-2 text-xs text-[var(--fc-warn)]">
+          <span>
+            {pendingUnknownTotal.toLocaleString()} pending tasks have no queued-at record and were not evaluated —
+            tasks re-run through Run or Run all, or requeued by a worker shutdown, carry no queued-at time.
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-6 text-xs"
+            onClick={() => updateView({ q: setClause(view.q, "pending_age", "=", "unknown"), page: 0 })}
+          >
+            List them
+          </Button>
+        </div>
       )}
 
       {/* Metadata facet chips — clicking COMPOSES a meta.key=value clause

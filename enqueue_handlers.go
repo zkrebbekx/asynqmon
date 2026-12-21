@@ -11,7 +11,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/hibiken/asynq"
 
-	"github.com/hibiken/asynqmon/jobs"
+	"github.com/zkrebbekx/asynqmon/jobs"
 )
 
 // ****************************************************************************
@@ -41,7 +41,7 @@ const enqueueAuditVerb = "enqueue"
 // enqueue through the embedded client, audit, and answer 201 with the created
 // task in the same taskInfo shape GET /api/queues/{qname}/tasks/{task_id}
 // returns (converted via the configured formatters).
-func newEnqueueTaskHandlerFunc(client *asynq.Client, store *jobs.Store, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
+func newEnqueueTaskHandlerFunc(client *asynq.Client, inspector *asynq.Inspector, store *jobs.Store, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		qname := mux.Vars(r)["qname"]
 		r.Body = http.MaxBytesReader(w, r.Body, maxEnqueueBodyBytes)
@@ -57,8 +57,19 @@ func newEnqueueTaskHandlerFunc(client *asynq.Client, store *jobs.Store, pf Paylo
 			writeErrorMsg(w, http.StatusBadRequest, errMsg)
 			return
 		}
+		if errMsg := checkEnqueueQueueExists(inspector, qname, req.CreateQueue); errMsg != "" {
+			writeErrorMsg(w, http.StatusBadRequest, errMsg)
+			return
+		}
 
-		info, err := client.EnqueueContext(r.Context(), asynq.NewTask(taskType, payload), taskOpts...)
+		// asynq 0.26 carries a header map on the task message. NewTask
+		// creates a task WITHOUT headers, so a clone of a task that has them
+		// must be built with NewTaskWithHeaders or the metadata is dropped.
+		task := asynq.NewTask(taskType, payload)
+		if len(req.Headers) > 0 {
+			task = asynq.NewTaskWithHeaders(taskType, payload, req.Headers)
+		}
+		info, err := client.EnqueueContext(r.Context(), task, taskOpts...)
 		if err != nil {
 			switch {
 			case errors.Is(err, asynq.ErrDuplicateTask):
@@ -98,6 +109,29 @@ func newEnqueueTaskHandlerFunc(client *asynq.Client, store *jobs.Store, pf Paylo
 	}
 }
 
+// checkEnqueueQueueExists refuses an unknown queue name unless the body asked
+// for the queue to be created. A typed queue name would otherwise create a
+// zero-consumer queue that the inventory hygiene report then flags (§3.10).
+// It returns "" when the request may proceed. A failed Queues() read also
+// returns "": the enqueue itself is the authority, and a Redis hiccup must
+// not block a legitimate task.
+func checkEnqueueQueueExists(inspector *asynq.Inspector, qname string, createQueue bool) string {
+	if createQueue || inspector == nil {
+		return ""
+	}
+	qnames, err := inspector.Queues()
+	if err != nil {
+		return ""
+	}
+	for _, q := range qnames {
+		if q == qname {
+			return ""
+		}
+	}
+	return fmt.Sprintf("queue: %q does not exist — check the name, "+
+		`or resend with "create_queue": true to create it`, qname)
+}
+
 // newEnqueueDisabledHandlerFunc answers the enqueue route when the capability
 // is gated off: 403 JSON with the reason (§5.10), never a bare 405.
 func newEnqueueDisabledHandlerFunc(readOnly bool) http.HandlerFunc {
@@ -126,6 +160,9 @@ type featuresResponse struct {
 	// hibiken/asynqmon#301); 0 = unlimited/unknown. The drawer uses it to
 	// render an honest "truncated at N chars" note on capped payloads.
 	PayloadDetailLimit int `json:"payload_detail_limit"`
+	// Version is the build version of the serving binary (Options.Version);
+	// "" when the embedder did not set it.
+	Version string `json:"version"`
 }
 
 // defaultCorrelationKeys is the Flow view's correlation-key list when
@@ -160,12 +197,13 @@ func normalizeCorrelationKeys(keys []string) []string {
 // Deliberately not part of /api/fleet/overview — that endpoint 503s whenever
 // the stats engine is disabled or has not swept yet, and capability
 // discovery must not depend on it.
-func newFeaturesHandlerFunc(enqueueEnabled bool, correlationKeys []string, payloadDetailLimit int) http.HandlerFunc {
+func newFeaturesHandlerFunc(enqueueEnabled bool, correlationKeys []string, payloadDetailLimit int, version string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var resp featuresResponse
 		resp.Features.Enqueue = enqueueEnabled
 		resp.CorrelationKeys = correlationKeys
 		resp.PayloadDetailLimit = payloadDetailLimit
+		resp.Version = version
 		writeResponseJSON(w, resp)
 	}
 }

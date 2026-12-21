@@ -14,7 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	. "github.com/smartystreets/goconvey/convey"
 
-	"github.com/hibiken/asynqmon/jobs"
+	"github.com/zkrebbekx/asynqmon/jobs"
 )
 
 // ****************************************************************************
@@ -35,8 +35,7 @@ import (
 // ****************************************************************************
 
 const (
-	enqueueTestRedisAddr = "127.0.0.1:6379"
-	enqueueTestRedisDB   = 8
+	enqueueTestRedisDB = 8
 )
 
 type enqueueTestEnv struct {
@@ -62,6 +61,11 @@ func newEnqueueTestEnv(t *testing.T) *enqueueTestEnv {
 	opt := asynq.RedisClientOpt{Addr: enqueueTestRedisAddr, DB: enqueueTestRedisDB}
 	client := asynq.NewClient(opt)
 	insp := asynq.NewInspector(opt)
+	// The queue "emails" must exist: since #53.4 an unknown queue name is a
+	// 400 unless the body carries "create_queue": true.
+	if _, err := client.Enqueue(asynq.NewTask("seed:exists", nil), asynq.Queue("emails")); err != nil {
+		t.Fatalf("seeding queue emails: %v", err)
+	}
 	t.Cleanup(func() {
 		client.Close()
 		insp.Close()
@@ -258,7 +262,7 @@ func TestFeaturesCorrelationKeys(t *testing.T) {
 	probe := func(keys []string) featuresResponse {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "/api/features", nil)
-		newFeaturesHandlerFunc(false, normalizeCorrelationKeys(keys), 0)(w, r)
+		newFeaturesHandlerFunc(false, normalizeCorrelationKeys(keys), 0, "")(w, r)
 		var f featuresResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &f); err != nil {
 			t.Fatalf("decoding features response: %v", err)
@@ -300,6 +304,145 @@ func TestFeaturesCorrelationKeys(t *testing.T) {
 // ----------------------------------------------------------------------------
 // Validation 400s (field-specific messages) and the unique-conflict 409.
 // ----------------------------------------------------------------------------
+
+// TestEnqueueTaskHeaders pins the asynq 0.26 header round trip (#44): a
+// clone of a task that carries headers must re-encode them, and a blank
+// header name must be refused. asynq.NewTask builds a task WITHOUT headers,
+// so the enqueue path uses NewTaskWithHeaders when the body carries any.
+func TestEnqueueTaskHeaders(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	router := env.newRouter(Options{EnableEnqueue: true})
+
+	headers := map[string]string{
+		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"tenant":      "acme",
+	}
+	var created taskInfo
+	w := doJSON(t, router, "POST", enqueueURL("emails"), map[string]interface{}{
+		"type": "email:send", "payload": `{"to":"ops@example.com"}`, "headers": headers,
+	}, &created)
+	var inspected *asynq.TaskInfo
+	if w.Code == http.StatusCreated {
+		inspected, _ = env.insp.GetTaskInfo("emails", created.ID)
+	}
+
+	var plain taskInfo
+	wp := doJSON(t, router, "POST", enqueueURL("emails"), map[string]interface{}{
+		"type": "email:send", "payload": "{}",
+	}, &plain)
+	var plainInspected *asynq.TaskInfo
+	if wp.Code == http.StatusCreated {
+		plainInspected, _ = env.insp.GetTaskInfo("emails", plain.ID)
+	}
+
+	wBlank := doJSON(t, router, "POST", enqueueURL("emails"), map[string]interface{}{
+		"type": "email:send", "payload": "{}", "headers": map[string]string{"  ": "v"},
+	}, nil)
+	var blankErr struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(wBlank.Body.Bytes(), &blankErr)
+
+	Convey("Given an enqueue-enabled router and asynq 0.26 task headers (#44)", t, func() {
+		Convey("When a task is enqueued with headers", func() {
+			Convey("Then asynq stores every header on the task message", func() {
+				So(w.Code, ShouldEqual, http.StatusCreated)
+				So(inspected, ShouldNotBeNil)
+				So(inspected.Headers, ShouldResemble, headers)
+			})
+		})
+		Convey("When a task is enqueued without headers", func() {
+			Convey("Then the stored task carries none", func() {
+				So(wp.Code, ShouldEqual, http.StatusCreated)
+				So(plainInspected, ShouldNotBeNil)
+				So(plainInspected.Headers, ShouldBeEmpty)
+			})
+		})
+		Convey("When a header name is blank", func() {
+			Convey("Then the request answers 400 with a field-specific message", func() {
+				So(wBlank.Code, ShouldEqual, http.StatusBadRequest)
+				So(blankErr.Error, ShouldContainSubstring, "headers: a header name must not be blank")
+			})
+		})
+	})
+}
+
+// TestTaskDetailReportsHeaders pins the READ side of the asynq 0.26 header
+// map: GET /api/queues/{qname}/tasks/{task_id} must report the headers the
+// task carries, and it must omit the field for a task without headers. The
+// clone-and-edit modal reads this endpoint, so a missing field silently
+// drops the source task's headers.
+func TestTaskDetailReportsHeaders(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	router := env.newRouter(Options{EnableEnqueue: true})
+
+	headers := map[string]string{
+		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"tenant":      "acme",
+	}
+	var created taskInfo
+	wc := doJSON(t, router, "POST", enqueueURL("emails"), map[string]interface{}{
+		"type": "email:send", "payload": `{"to":"ops@example.com"}`, "headers": headers,
+	}, &created)
+
+	var plain taskInfo
+	wp := doJSON(t, router, "POST", enqueueURL("emails"), map[string]interface{}{
+		"type": "email:digest", "payload": "{}",
+	}, &plain)
+
+	// Read both tasks back through the detail endpoint the drawer uses.
+	var withHeaders taskInfo
+	wgh := doJSON(t, router, "GET", "/api/queues/emails/tasks/"+created.ID, nil, &withHeaders)
+
+	var withoutHeaders taskInfo
+	wgp := doJSON(t, router, "GET", "/api/queues/emails/tasks/"+plain.ID, nil, &withoutHeaders)
+	plainBody := wgp.Body.String()
+
+	// The pending list shares the baseTask shape, so it carries them too.
+	var pending struct {
+		Tasks []struct {
+			ID      string            `json:"id"`
+			Headers map[string]string `json:"headers"`
+		} `json:"tasks"`
+	}
+	wl := doJSON(t, router, "GET", "/api/queues/emails/pending_tasks", nil, &pending)
+	listed := map[string]map[string]string{}
+	for _, p := range pending.Tasks {
+		listed[p.ID] = p.Headers
+	}
+
+	Convey("Given a task enqueued with headers and one enqueued without (#44 read side)", t, func() {
+		So(wc.Code, ShouldEqual, http.StatusCreated)
+		So(wp.Code, ShouldEqual, http.StatusCreated)
+
+		Convey("When the enqueue response is read", func() {
+			Convey("Then it already echoes the headers back", func() {
+				So(created.Headers, ShouldResemble, headers)
+			})
+		})
+		Convey("When the task detail endpoint is called for the task with headers", func() {
+			Convey("Then it answers 200 and reports every header", func() {
+				So(wgh.Code, ShouldEqual, http.StatusOK)
+				So(withHeaders.ID, ShouldEqual, created.ID)
+				So(withHeaders.Headers, ShouldResemble, headers)
+			})
+		})
+		Convey("When the task detail endpoint is called for the task without headers", func() {
+			Convey("Then the JSON body omits the headers field entirely", func() {
+				So(wgp.Code, ShouldEqual, http.StatusOK)
+				So(withoutHeaders.Headers, ShouldBeEmpty)
+				So(plainBody, ShouldNotContainSubstring, `"headers"`)
+			})
+		})
+		Convey("When the pending task list is read", func() {
+			Convey("Then the listed task carries its headers and the other omits them", func() {
+				So(wl.Code, ShouldEqual, http.StatusOK)
+				So(listed[created.ID], ShouldResemble, headers)
+				So(listed[plain.ID], ShouldBeEmpty)
+			})
+		})
+	})
+}
 
 func TestEnqueueValidationAndConflicts(t *testing.T) {
 	env := newEnqueueTestEnv(t)
@@ -392,3 +535,67 @@ func TestEnqueueValidationAndConflicts(t *testing.T) {
 		})
 	})
 }
+
+// ----------------------------------------------------------------------------
+// #53.4: an unknown queue name is a 400 unless the body opts in with
+// "create_queue": true, and a deadline in the past is a 400.
+// ----------------------------------------------------------------------------
+
+func TestEnqueueQueueExistenceAndDeadline(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	router := env.newRouter(Options{EnableEnqueue: true})
+
+	post := func(qname string, body map[string]interface{}) (int, string) {
+		w := doJSON(t, router, "POST", enqueueURL(qname), body, nil)
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &e)
+		return w.Code, e.Error
+	}
+
+	typoCode, typoBody := post("emials", map[string]interface{}{"type": "email:send"})
+	createdCode, _ := post("emials", map[string]interface{}{"type": "email:send", "create_queue": true})
+	// The queue exists now, so a second plain enqueue is accepted.
+	againCode, _ := post("emials", map[string]interface{}{"type": "email:send"})
+
+	pastCode, pastBody := post("emails", map[string]interface{}{
+		"type": "email:send", "deadline": time.Now().Add(-time.Minute).Format(time.RFC3339),
+	})
+	futureCode, _ := post("emails", map[string]interface{}{
+		"type": "email:send", "deadline": time.Now().Add(time.Hour).Format(time.RFC3339),
+	})
+
+	queues, queuesErr := env.insp.Queues()
+
+	Convey("Given an enqueue-enabled router and the queue emails", t, func() {
+		Convey("When the request names a queue that does not exist", func() {
+			Convey("Then it answers 400 and names the create_queue opt-in", func() {
+				So(typoCode, ShouldEqual, http.StatusBadRequest)
+				So(typoBody, ShouldContainSubstring, "does not exist")
+				So(typoBody, ShouldContainSubstring, "create_queue")
+			})
+		})
+		Convey("When the same request carries create_queue true", func() {
+			Convey("Then the task is created and the queue exists afterwards", func() {
+				So(createdCode, ShouldEqual, http.StatusCreated)
+				So(againCode, ShouldEqual, http.StatusCreated)
+				So(queuesErr, ShouldBeNil)
+				So(queues, ShouldContain, "emials")
+			})
+		})
+		Convey("When the deadline is earlier than now", func() {
+			Convey("Then it answers 400 with a field-specific message", func() {
+				So(pastCode, ShouldEqual, http.StatusBadRequest)
+				So(pastBody, ShouldContainSubstring, "deadline: must be in the future")
+			})
+		})
+		Convey("When the deadline is in the future", func() {
+			Convey("Then the task is created", func() {
+				So(futureCode, ShouldEqual, http.StatusCreated)
+			})
+		})
+	})
+}
+
+var enqueueTestRedisAddr = testRedisAddrFromEnv()

@@ -55,8 +55,23 @@ type Env struct {
 	// PendingSince: pending task → pending_since (task-hash field).
 	PendingSince map[string]time.Time
 
+	// PendingSinceUnknown counts prepared pending tasks whose task hash
+	// carries no usable pending_since. asynq writes the field on Enqueue
+	// and scheduler forwarding only; RunTask, RunAll and a worker's
+	// shutdown requeue move a task to pending without it (review #48).
+	// pending_age> reports false for such a task; pending_age=unknown
+	// lists it.
+	PendingSinceUnknown int
+
 	// GroupEnteredAt: aggregating task → group zset score.
 	GroupEnteredAt map[string]time.Time
+
+	// ArchivedAt: archived task → archived zset score, which asynq sets to
+	// the archive time. It is the SAME value the cursor mode's
+	// ZRANGEBYSCORE reads, so both modes answer `died>` from one number.
+	// TaskInfo.LastFailedAt is zero on a task archived by hand
+	// (Inspector.ArchiveTask), and would otherwise disagree (#54.3).
+	ArchivedAt map[string]time.Time
 }
 
 // WorkerObs is the slice of WorkerInfo a predicate needs.
@@ -88,6 +103,13 @@ type Plan struct {
 	NeedsOrphans      bool // orphaned
 	NeedsPendingSince bool // pending_age>
 	NeedsGroupScores  bool // group_age>
+	// NeedsArchivedScores marks a `died>` plan: the executor fills
+	// Env.ArchivedAt from the archived zset so the scan-mode predicate reads
+	// the same score the cursor mode ranges over (#54.3). Unlike the flags
+	// above this one is an ACCURACY input, not a hard requirement — without
+	// it the predicate falls back to LastFailedAt, so CompileMatcher stays
+	// available to env-free callers.
+	NeedsArchivedScores bool
 
 	// Group is the `group=` clause value ("" = all groups; aggregating only).
 	Group string
@@ -168,6 +190,9 @@ func Compile(q *Query, state string, now time.Time) (*Plan, *ParseError) {
 			lo, hi := scoreRange(&c, state, now)
 			p.ScoreMin = math.Max(p.ScoreMin, lo)
 			p.ScoreMax = math.Min(p.ScoreMax, hi)
+			if c.Field == "died" {
+				p.NeedsArchivedScores = true
+			}
 			preds = append(preds, scorePredicate(&c, state, now))
 			continue
 		}
@@ -260,9 +285,25 @@ func scorePredicate(c *Clause, state string, now time.Time) func(*Env, *asynq.Ta
 			return !ti.NextProcessAt.IsZero() && !ti.NextProcessAt.After(envNow(env, now))
 		}
 	case "died":
-		// Archived died-at == LastFailedAt (the archive zset scores by it).
+		// died-at is the archived zset score — the exact value cursor mode
+		// ranges over. asynq writes LastFailedAt only on a task that failed;
+		// a task archived by hand (Inspector.ArchiveTask) keeps a zero
+		// LastFailedAt with a live zset score, so reading LastFailedAt alone
+		// made scan mode and cursor mode disagree (#54.3).
+		bound := now.Add(-cc.Dur)
 		return func(env *Env, ti *asynq.TaskInfo) bool {
-			return !ti.LastFailedAt.IsZero() && !ti.LastFailedAt.After(now.Add(-cc.Dur))
+			if env != nil && env.ArchivedAt != nil {
+				if at, ok := env.ArchivedAt[EnvKey(ti.Queue, ti.ID)]; ok {
+					return !at.After(bound)
+				}
+			}
+			if !ti.LastFailedAt.IsZero() {
+				return !ti.LastFailedAt.After(bound)
+			}
+			// No score and no failure stamp: the died-at is unknown. Cursor
+			// mode listed the task from its score, so agree with it instead
+			// of dropping the row at re-verification time.
+			return true
 		}
 	case "expires":
 		bound := cc.Time
@@ -316,13 +357,23 @@ func clausePredicate(c *Clause, now time.Time) func(*Env, *asynq.TaskInfo) bool 
 		}
 	case "meta":
 		key, want := cc.MetaKey, cc.Value
+		// A numeric clause value compares numerically against a numeric
+		// payload value (10 = 10.0 = 1e1); parsed once here (review #54.6).
+		wantNum, wantErr := strconv.ParseFloat(want, 64)
+		wantIsNum := wantErr == nil
 		return func(_ *Env, ti *asynq.TaskInfo) bool {
 			var obj map[string]interface{}
 			if err := json.Unmarshal(ti.Payload, &obj); err != nil {
 				return false
 			}
 			v, ok := obj[key]
-			return ok && metaScalarString(v) == want
+			if !ok {
+				return false
+			}
+			if f, isNum := v.(float64); isNum {
+				return wantIsNum && f == wantNum
+			}
+			return metaScalarString(v) == want
 		}
 	case "retries":
 		n := int(cc.Num)
@@ -356,6 +407,18 @@ func clausePredicate(c *Clause, now time.Time) func(*Env, *asynq.TaskInfo) bool 
 			return !ti.LastFailedAt.IsZero() && ti.LastFailedAt.Before(bound)
 		}
 	case "pending_age":
+		if cc.Op == OpEq {
+			// pending_age=unknown: the task has no pending_since record
+			// (review #48). Without a prepared env nothing is known, so
+			// the predicate reports false rather than guess.
+			return func(env *Env, ti *asynq.TaskInfo) bool {
+				if env == nil || env.PendingSince == nil {
+					return false
+				}
+				_, ok := env.PendingSince[EnvKey(ti.Queue, ti.ID)]
+				return !ok
+			}
+		}
 		d := cc.Dur
 		return func(env *Env, ti *asynq.TaskInfo) bool {
 			if env == nil || env.PendingSince == nil {
@@ -406,7 +469,10 @@ func clausePredicate(c *Clause, now time.Time) func(*Env, *asynq.TaskInfo) bool 
 
 // metaScalarString renders a JSON scalar the way the console chips do;
 // nested values render "" and therefore never match. Mirrors the search
-// endpoint's semantics exactly.
+// endpoint's semantics exactly. Numbers are compared numerically before
+// this renderer runs (see the meta predicate); it stays the fallback for a
+// non-numeric clause value. An integer beyond 2^53 cannot match exactly:
+// the float64 JSON decode gives neighbouring integers one value (#54.6).
 func metaScalarString(v interface{}) string {
 	switch val := v.(type) {
 	case nil:

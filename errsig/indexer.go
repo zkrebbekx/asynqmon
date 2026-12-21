@@ -18,7 +18,9 @@ import (
 	"github.com/hibiken/asynq"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/hibiken/asynqmon/internal/leasefence"
+	"github.com/zkrebbekx/asynqmon/internal/leasefence"
+	"github.com/zkrebbekx/asynqmon/internal/loglimit"
+	"github.com/zkrebbekx/asynqmon/internal/safego"
 )
 
 // ****************************************************************************
@@ -44,6 +46,17 @@ const (
 	defaultMaxTailPerQueue = 1000 // GetTaskInfo budget per queue per sweep
 	defaultMaxSamplePer    = 200  // retry window size per queue per sample
 	tailBatchSize          = 200  // ZRANGEBYSCORE page size
+
+	// defaultTailSafetyLag keeps the archived-tail cursor out of the second
+	// that is still running. asynq scores the archived zset in whole
+	// seconds (died_at). The cursor is a (score, id) pair and the sweep
+	// skips a tie it already served, so a task archived LATER in the same
+	// second as the cursor, whose random UUID sorts below the cursor id,
+	// would be skipped forever. The sweep therefore stops at
+	// now - defaultTailSafetyLag; entries above that boundary wait for the
+	// next sweep. Two seconds also absorb a small clock difference between
+	// the workers that write died_at and the Redis TIME the sweep reads.
+	defaultTailSafetyLag = 2 * time.Second
 
 	// defaultCommandBudget is the indexer's Redis command spend cap in
 	// commands per second. The stats engine's §5.1 governor covers only
@@ -87,6 +100,14 @@ type Config struct {
 	// second, governing tail sweeps and retry samples alike. Runs that
 	// exceed it rotate across ticks from a holder-local cursor. Default 500.
 	CommandBudget int
+	// TailSafetyLag holds the archived-tail sweep back from the current
+	// second, so no task can be archived into a second the cursor already
+	// passed. Default 2s. Raise it when worker clocks differ from the Redis
+	// clock by more than that.
+	TailSafetyLag time.Duration
+	// Now returns the current time. Default time.Now. Tests inject a clock
+	// so they can step over TailSafetyLag instead of sleeping.
+	Now func() time.Time
 	// InstanceID identifies this replica in the lease. Default
 	// "hostname:pid:<random>".
 	InstanceID string
@@ -105,6 +126,10 @@ type Indexer struct {
 
 	kick    chan struct{}
 	holding int32
+
+	// errLog rate-limits the repeated lease-failure lines (acquire and
+	// renewal, each under its own key).
+	errLog *loglimit.Limiter
 
 	// fence is the shared lease+fencing-token helper (§5.13, phase 12);
 	// token is the fencing token minted at acquisition (atomic; 0 while not
@@ -129,6 +154,67 @@ type Indexer struct {
 	sampleRot string
 	failedByQ map[string]int64
 	trimmedQ  map[string]bool
+
+	// spend records what the last run of each feeder cost in Redis
+	// commands, merge phase included (#52.5). The health readout serves it
+	// per replica, so an operator sees the indexer's real spend against its
+	// budget instead of only the governed read phase.
+	spendMu sync.Mutex
+	spend   Spend
+}
+
+// Spend is the command cost of this replica's last run of each feeder
+// (§5.7 command budget; #52.5). Commands counts every Redis command the run
+// issued: the governed read phase plus the merge phase (the signature
+// reload and every write command of the fenced batch).
+type Spend struct {
+	// Budget is the configured commands-per-second cap.
+	Budget int
+
+	// TailCommands is the last archived-tail sweep's total command count;
+	// TailMergeCommands is the merge phase's share of it; TailBudget is the
+	// per-sweep allowance; TailAt is when that sweep finished.
+	TailCommands      int
+	TailMergeCommands int
+	TailBudget        int
+	TailAt            time.Time
+
+	// SampleCommands, SampleMergeCommands, SampleBudget and SampleAt are
+	// the same numbers for the last retry sample.
+	SampleCommands      int
+	SampleMergeCommands int
+	SampleBudget        int
+	SampleAt            time.Time
+}
+
+// Spend returns this replica's last-run command costs. Holder-local: a
+// standby that never ran a feeder reports zeros.
+func (ix *Indexer) Spend() Spend {
+	ix.spendMu.Lock()
+	defer ix.spendMu.Unlock()
+	return ix.spend
+}
+
+// recordTailSpend stores the finished tail sweep's cost.
+func (ix *Indexer) recordTailSpend(now time.Time, total, merge, budget int) {
+	ix.spendMu.Lock()
+	defer ix.spendMu.Unlock()
+	ix.spend.Budget = ix.cfg.CommandBudget
+	ix.spend.TailCommands = total
+	ix.spend.TailMergeCommands = merge
+	ix.spend.TailBudget = budget
+	ix.spend.TailAt = now
+}
+
+// recordSampleSpend stores the finished retry sample's cost.
+func (ix *Indexer) recordSampleSpend(now time.Time, total, merge, budget int) {
+	ix.spendMu.Lock()
+	defer ix.spendMu.Unlock()
+	ix.spend.Budget = ix.cfg.CommandBudget
+	ix.spend.SampleCommands = total
+	ix.spend.SampleMergeCommands = merge
+	ix.spend.SampleBudget = budget
+	ix.spend.SampleAt = now
 }
 
 // NewIndexer creates an Indexer. It does not touch Redis until Start (or one
@@ -158,6 +244,12 @@ func NewIndexer(cfg Config) *Indexer {
 	if cfg.CommandBudget <= 0 {
 		cfg.CommandBudget = defaultCommandBudget
 	}
+	if cfg.TailSafetyLag <= 0 {
+		cfg.TailSafetyLag = defaultTailSafetyLag
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	if cfg.InstanceID == "" {
 		cfg.InstanceID = defaultInstanceID()
 	}
@@ -170,6 +262,7 @@ func NewIndexer(cfg Config) *Indexer {
 		rc:        cfg.RedisClient,
 		insp:      cfg.Inspector,
 		logf:      logf,
+		errLog:    loglimit.New(cfg.Now),
 		kick:      make(chan struct{}, 1),
 		fence:     newIndexerFence(cfg.RedisClient),
 		failedByQ: make(map[string]int64),
@@ -200,8 +293,8 @@ func (ix *Indexer) Start(ctx context.Context) {
 	ix.started = true
 	ctx, ix.cancel = context.WithCancel(ctx)
 	ix.wg.Add(2)
-	go ix.leaseLoop(ctx)
-	go ix.workLoop(ctx)
+	safego.GoLoop(ctx, "errsig: lease loop", ix.wg.Done, func() { ix.leaseLoop(ctx) })
+	safego.GoLoop(ctx, "errsig: work loop", ix.wg.Done, func() { ix.workLoop(ctx) })
 }
 
 // Stop cancels both loops, waits for them, and best-effort releases the
@@ -236,8 +329,10 @@ func (ix *Indexer) LeaseHeld() bool { return atomic.LoadInt32(&ix.holding) == 1 
 // InstanceID returns this replica's lease identity.
 func (ix *Indexer) InstanceID() string { return ix.cfg.InstanceID }
 
+// leaseLoop renews or acquires the lease until ctx is done.
+// safego.GoLoop owns the WaitGroup slot and restarts the loop after a
+// panic, so the loop must not call Done itself.
 func (ix *Indexer) leaseLoop(ctx context.Context) {
-	defer ix.wg.Done()
 	ticker := time.NewTicker(ix.cfg.LeaseTTL / 3)
 	defer ticker.Stop()
 	for {
@@ -250,12 +345,30 @@ func (ix *Indexer) leaseLoop(ctx context.Context) {
 	}
 }
 
+// Log keys and prefixes for the rate-limited lease failures. A Redis ACL
+// user without write permission never acquires the lease, so the acquire
+// fails on every tick forever: three roles at a 5-second tick printed about
+// 51,000 identical lines a day. The limiter keeps the first line verbatim,
+// then prints one line a minute, then one recovery line. The acquire and the
+// renewal use separate keys, so one failure never masks the other.
+const (
+	leaseAcquireLogKey    = "lease-acquire"
+	leaseAcquireLogPrefix = "asynqmon: errsig: acquiring indexer lease"
+	leaseRenewLogKey      = "lease-renew"
+	leaseRenewLogPrefix   = "asynqmon: errsig: renewing indexer lease"
+)
+
 func (ix *Indexer) leaseTick(ctx context.Context) {
 	if atomic.LoadInt32(&ix.holding) == 1 {
 		ok, err := ix.fence.Renew(ctx, ix.cfg.InstanceID, ix.cfg.LeaseTTL)
+		if err == nil {
+			// The call reached Redis, so the renewal is healthy again. This
+			// clears the failure state and prints the recovery line once.
+			ix.errLog.Report(ix.logf, leaseRenewLogKey, leaseRenewLogPrefix, nil)
+		}
 		if err != nil || !ok {
 			if err != nil && ctx.Err() == nil {
-				ix.logf("asynqmon: errsig: renewing indexer lease: %v", err)
+				ix.errLog.Report(ix.logf, leaseRenewLogKey, leaseRenewLogPrefix, err)
 			} else if !ok {
 				ix.logf("asynqmon: errsig: indexer lease lost; standing by")
 			}
@@ -267,10 +380,13 @@ func (ix *Indexer) leaseTick(ctx context.Context) {
 	token, err := ix.fence.Acquire(ctx, ix.cfg.InstanceID, ix.cfg.LeaseTTL)
 	if err != nil {
 		if ctx.Err() == nil {
-			ix.logf("asynqmon: errsig: acquiring indexer lease: %v", err)
+			ix.errLog.Report(ix.logf, leaseAcquireLogKey, leaseAcquireLogPrefix, err)
 		}
 		return
 	}
+	// The acquire reached Redis. Token 0 only means another replica holds
+	// the lease, which is not a failure.
+	ix.errLog.Report(ix.logf, leaseAcquireLogKey, leaseAcquireLogPrefix, nil)
 	if token > 0 {
 		atomic.StoreInt64(&ix.token, token)
 		atomic.StoreInt32(&ix.holding, 1)
@@ -286,8 +402,11 @@ func (ix *Indexer) leaseTick(ctx context.Context) {
 // (both feeders run sequentially on one goroutine — no concurrent writes to
 // merge, so read-modify-write of signature hashes stays race-free under the
 // single lease).
+// workLoop sweeps the archived tail and samples retries while this replica
+// holds the lease.
+// safego.GoLoop owns the WaitGroup slot and restarts the loop after a
+// panic, so the loop must not call Done itself.
 func (ix *Indexer) workLoop(ctx context.Context) {
-	defer ix.wg.Done()
 	ticker := time.NewTicker(ix.cfg.TailInterval)
 	defer ticker.Stop()
 	var lastSample time.Time
@@ -326,11 +445,14 @@ var ErrSuperseded = errors.New("errsig: fencing token superseded; another replic
 // writes, the documented *Now semantics).
 func (ix *Indexer) currentToken() int64 { return atomic.LoadInt64(&ix.token) }
 
-// standDown clears holder state after a fence rejection so the lease loop
-// re-contends instead of retrying doomed writes.
-func (ix *Indexer) standDown() {
-	atomic.StoreInt32(&ix.holding, 0)
-	atomic.StoreInt64(&ix.token, 0)
+// standDown clears holder state after the fenced write carrying `rejected`
+// was refused, so the lease loop re-contends instead of retrying doomed
+// writes. It skips the stand-down when `rejected` is older than the token
+// this replica holds now (#52.1): the replica re-acquired the lease after
+// its own lease expired mid-run, so the rejection is stale and the fresh
+// lease must survive.
+func (ix *Indexer) standDown(rejected int64) {
+	leasefence.StandDown(&ix.token, &ix.holding, rejected)
 }
 
 // hsetCmd flattens a field map into one HSET command.
@@ -410,7 +532,7 @@ func rotateFrom(qnames []string, last string) []string {
 // of lease ownership (exposed for tests and operational tooling; running it
 // off-lease only costs duplicate reads and idempotent merges).
 func (ix *Indexer) SweepTailNow(ctx context.Context) error {
-	now := time.Now()
+	now := ix.cfg.Now()
 	// Capture the fencing token ONCE, up front. A lease lost mid-sweep zeroes
 	// ix.token, and reading it at write time would silently convert the
 	// fenced merge into an unfenced one — the exact stale-holder overwrite
@@ -450,6 +572,12 @@ func (ix *Indexer) SweepTailNow(ctx context.Context) error {
 		budget = 4 * metaChunkSize // floor: always complete at least one chunk
 	}
 	spent := 1 // SMEMBERS
+
+	// Highest died-at second this sweep may examine (see
+	// defaultTailSafetyLag). Entries at or above the boundary stay for the
+	// next sweep, so the cursor never enters a second that can still
+	// receive entries.
+	maxScore := now.Add(-ix.cfg.TailSafetyLag).Unix()
 
 	agg := make(map[string]*tailAccum)
 	newCursors := make(map[string]string)
@@ -498,7 +626,7 @@ func (ix *Indexer) SweepTailNow(ctx context.Context) error {
 			if v, err := metas[i].cursor.Result(); err == nil {
 				cur = decodeCursor(v)
 			}
-			newCur, tailSpent, err := ix.tailQueue(ctx, q, cur, agg)
+			newCur, tailSpent, err := ix.tailQueue(ctx, q, cur, maxScore, agg)
 			spent += tailSpent
 			if err != nil {
 				return fmt.Errorf("tailing archived %q: %w", q, err)
@@ -531,18 +659,25 @@ func (ix *Indexer) SweepTailNow(ctx context.Context) error {
 	}
 	sort.Strings(trimmed)
 
-	if err := ix.mergeAndWrite(ctx, now, token, agg, failedTotal, trimmed, newCursors); err != nil {
+	mergeSpent, err := ix.mergeAndWrite(ctx, now, token, agg, failedTotal, trimmed, newCursors)
+	spent += mergeSpent
+	if err != nil {
 		return err
 	}
+	// The merge phase used to be invisible in the budget readout (#52.5):
+	// one ZRANGE, one HGETALL per tracked signature and the whole fenced
+	// write batch. It is counted now, so the health readout shows the real
+	// spend.
+	ix.recordTailSpend(now, spent, mergeSpent, budget)
 	return nil
 }
 
-// tailQueue walks one queue's archived zset from its cursor, died-at
-// ascending, decoding up to MaxTailPerQueue entries. Every entry examined —
+// tailQueue walks one queue's archived zset from its cursor up to maxScore,
+// died-at ascending, decoding up to MaxTailPerQueue entries. Every entry examined —
 // including ones whose task vanished (trim/delete) or moved state between
 // the ZRANGE and the fetch — advances the cursor, so a poisoned or trimmed
 // range can never wedge the tail.
-func (ix *Indexer) tailQueue(ctx context.Context, q string, cur tailCursor, agg map[string]*tailAccum) (tailCursor, int, error) {
+func (ix *Indexer) tailQueue(ctx context.Context, q string, cur tailCursor, maxScore int64, agg map[string]*tailAccum) (tailCursor, int, error) {
 	// Paging strategy: advance the score window (Min) to the ROLLING cursor
 	// after every page, with an offset used only to step through runs of
 	// equal scores. A fixed Min with a globally growing offset was not
@@ -557,6 +692,13 @@ func (ix *Indexer) tailQueue(ctx context.Context, q string, cur tailCursor, agg 
 	if cur.valid {
 		minStr = strconv.FormatInt(cur.score, 10) // inclusive; ties filtered below
 	}
+	// The window stops at maxScore (inclusive), never at +inf: a second that
+	// is still running can still receive entries, and the tie filter below
+	// would skip every one of them whose id sorts under the cursor id.
+	maxStr := strconv.FormatInt(maxScore, 10)
+	if cur.valid && cur.score > maxScore {
+		return cur, 0, nil // cursor already past the safe boundary
+	}
 	newCur := cur
 	examined := 0
 	spent := 0
@@ -564,7 +706,7 @@ func (ix *Indexer) tailQueue(ctx context.Context, q string, cur tailCursor, agg 
 
 	for examined < ix.cfg.MaxTailPerQueue {
 		entries, err := ix.rc.ZRangeByScoreWithScores(ctx, archivedKey(q), &redis.ZRangeBy{
-			Min: minStr, Max: "+inf", Offset: offset, Count: tailBatchSize,
+			Min: minStr, Max: maxStr, Offset: offset, Count: tailBatchSize,
 		}).Result()
 		spent++
 		if err != nil && !errors.Is(err, redis.Nil) {
@@ -651,14 +793,16 @@ func (ix *Indexer) tailQueue(ctx context.Context, q string, cur tailCursor, agg 
 // archived observations, rolls every signature's trend snapshot (untouched
 // signatures must still roll toward a flat delta, or a dead signature would
 // read "growing" forever), and writes back only what changed.
-func (ix *Indexer) mergeAndWrite(ctx context.Context, now time.Time, token int64, agg map[string]*tailAccum, failedTotal int64, trimmed []string, newCursors map[string]string) error {
+func (ix *Indexer) mergeAndWrite(ctx context.Context, now time.Time, token int64, agg map[string]*tailAccum, failedTotal int64, trimmed []string, newCursors map[string]string) (int, error) {
+	spent := 1 // ZRANGE
 	indexSigs, err := ix.rc.ZRange(ctx, indexKey, 0, -1).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
-		return fmt.Errorf("reading signature index: %w", err)
+		return spent, fmt.Errorf("reading signature index: %w", err)
 	}
-	all, _, err := readSignatureHashes(ctx, ix.rc, indexSigs)
+	all, hgets, err := readSignatureHashes(ctx, ix.rc, indexSigs)
+	spent += hgets
 	if err != nil {
-		return fmt.Errorf("reading signature hashes: %w", err)
+		return spent, fmt.Errorf("reading signature hashes: %w", err)
 	}
 
 	writeSet := make(map[string]bool)
@@ -699,7 +843,7 @@ func (ix *Indexer) mergeAndWrite(ctx context.Context, now time.Time, token int64
 		s := all[sig]
 		fields, herr := s.toHash()
 		if herr != nil {
-			return fmt.Errorf("encoding signature %s: %w", sig, herr)
+			return spent, fmt.Errorf("encoding signature %s: %w", sig, herr)
 		}
 		cmds = append(cmds,
 			hsetCmd(sigKey(sig), fields),
@@ -718,7 +862,7 @@ func (ix *Indexer) mergeAndWrite(ctx context.Context, now time.Time, token int64
 
 	trimmedJSON, err := json.Marshal(trimmed)
 	if err != nil {
-		return fmt.Errorf("encoding trimmed queues: %w", err)
+		return spent, fmt.Errorf("encoding trimmed queues: %w", err)
 	}
 	cmds = append(cmds,
 		leasefence.Cmd{"HSET", metaKey,
@@ -738,28 +882,32 @@ func (ix *Indexer) mergeAndWrite(ctx context.Context, now time.Time, token int64
 		// TTL prune (90d, mirroring the archive) + population cap.
 		leasefence.Cmd{"ZREMRANGEBYSCORE", indexKey, "-inf", strconv.FormatInt(now.Add(-indexTTL).Unix(), 10)},
 		leasefence.Cmd{"PEXPIRE", indexKey, ttlMs})
+	spent += len(cmds)
 	ok, err := ix.fence.Exec(ctx, token, cmds)
 	if err != nil {
-		return fmt.Errorf("writing signature index: %w", err)
+		return spent, fmt.Errorf("writing signature index: %w", err)
 	}
 	if !ok {
-		ix.standDown()
-		return ErrSuperseded
+		ix.standDown(token)
+		return spent, ErrSuperseded
 	}
 
-	return ix.enforceCap(ctx, token)
+	capSpent, err := ix.enforceCap(ctx, token)
+	return spent + capSpent, err
 }
 
 // enforceCap evicts the lowest-last_seen signatures beyond maxSignatures
 // (fence-guarded like every index write).
-func (ix *Indexer) enforceCap(ctx context.Context, token int64) error {
+func (ix *Indexer) enforceCap(ctx context.Context, token int64) (int, error) {
+	spent := 1 // ZCARD
 	total, err := ix.rc.ZCard(ctx, indexKey).Result()
 	if err != nil || total <= maxSignatures {
-		return err
+		return spent, err
 	}
+	spent++ // ZRANGE
 	evict, err := ix.rc.ZRange(ctx, indexKey, 0, total-maxSignatures-1).Result()
 	if err != nil {
-		return err
+		return spent, err
 	}
 	cmds := make([]leasefence.Cmd, 0, 3*len(evict))
 	for _, sig := range evict {
@@ -768,15 +916,16 @@ func (ix *Indexer) enforceCap(ctx context.Context, token int64) error {
 			leasefence.Cmd{"ZREM", indexKey, sig},
 			leasefence.Cmd{"SREM", retrySigsKey, sig})
 	}
+	spent += len(cmds)
 	ok, err := ix.fence.Exec(ctx, token, cmds)
 	if err != nil {
-		return err
+		return spent, err
 	}
 	if !ok {
-		ix.standDown()
-		return ErrSuperseded
+		ix.standDown(token)
+		return spent, ErrSuperseded
 	}
-	return nil
+	return spent, nil
 }
 
 // ----------------------------------------------------------------------------
@@ -798,7 +947,7 @@ type retryAccum struct {
 // task reappears in every sample. A signature whose retry tasks drained (and
 // which has no archived observations) is removed entirely.
 func (ix *Indexer) SampleRetryNow(ctx context.Context) error {
-	now := time.Now()
+	now := ix.cfg.Now()
 	// Captured up front for the same reason as SweepTailNow: a lease lost
 	// mid-run must fail the fence CAS, not silently write unfenced.
 	token := ix.currentToken()
@@ -882,9 +1031,11 @@ func (ix *Indexer) SampleRetryNow(ctx context.Context) error {
 	// — but only for cells in queues this run actually swept; a budgeted
 	// partial run must not zero contributions it never re-observed).
 	prev, err := ix.rc.SMembers(ctx, retrySigsKey).Result()
+	spent++ // SMEMBERS of the retry-sampled set (merge phase; #52.5)
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return fmt.Errorf("reading retry-sampled set: %w", err)
 	}
+	mergeSpent := 1
 	union := make(map[string]bool, len(prev)+len(observed))
 	for _, sig := range prev {
 		union[sig] = true
@@ -898,7 +1049,9 @@ func (ix *Indexer) SampleRetryNow(ctx context.Context) error {
 	}
 	sort.Strings(sigsList)
 
-	existing, _, err := readSignatureHashes(ctx, ix.rc, sigsList)
+	existing, hgets, err := readSignatureHashes(ctx, ix.rc, sigsList)
+	spent += hgets
+	mergeSpent += hgets
 	if err != nil {
 		return fmt.Errorf("reading signature hashes: %w", err)
 	}
@@ -984,13 +1137,16 @@ func (ix *Indexer) SampleRetryNow(ctx context.Context) error {
 		leasefence.Cmd{"HSET", metaKey, "sample_at", strconv.FormatInt(now.Unix(), 10)},
 		leasefence.Cmd{"PEXPIRE", metaKey, ttlMs},
 		leasefence.Cmd{"PEXPIRE", indexKey, ttlMs})
+	spent += len(cmds)
+	mergeSpent += len(cmds)
 	ok, err := ix.fence.Exec(ctx, token, cmds)
 	if err != nil {
 		return fmt.Errorf("writing retry sample: %w", err)
 	}
 	if !ok {
-		ix.standDown()
+		ix.standDown(token)
 		return ErrSuperseded
 	}
+	ix.recordSampleSpend(now, spent, mergeSpent, budget)
 	return nil
 }

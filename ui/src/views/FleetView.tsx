@@ -24,10 +24,10 @@ import {
 } from "../api-series";
 import { paths, attentionFindingPath } from "../paths";
 import { timeAgo } from "../utils";
-import { formatErrorRate, formatFindingValue, severityTone } from "../lib/fleet";
+import { formatErrorRate, formatFindingValue, severityTone, SEV_STRIPE } from "../lib/fleet";
 import { formatRate, learningRemaining, ratePerMinute } from "../lib/series";
 import { formatSigCount, trendTone } from "../lib/errsig";
-import { FcChip, MicroLabel, SEV_STRIPE } from "../components/FleetBits";
+import { FcChip, MicroLabel } from "../components/FleetBits";
 import PageShell from "../components/PageShell";
 import { RingBars, Sparkline } from "../components/charts";
 import { cn } from "../lib/utils";
@@ -85,6 +85,8 @@ function useFleetSeries(findings: AttentionFinding[] | undefined) {
     const specs: SeriesSpec[] = [...KPI_SPECS];
     for (const ref of findingKey === "" ? [] : findingKey.split(",")) {
       const [scope, metric] = ref.split("|");
+      // findingKey joins "<scope>|<metric>" pairs, so both halves exist.
+      if (scope === undefined || metric === undefined) continue;
       specs.push({ scope, metric, window: "3h", points: SPARK_POINTS });
     }
     try {
@@ -395,7 +397,7 @@ function FailurePulse({
                 }
               />
               <div className="mt-1 flex justify-between text-[10px] text-[var(--fc-ink3)]">
-                <span>{pulse.points.length > 0 ? hourFmt(pulse.points[0].t) : ""}</span>
+                <span>{pulse.points[0] ? hourFmt(pulse.points[0].t) : ""}</span>
                 <span>
                   {markers.length > 0 &&
                     `${markers.length} deploy marker${markers.length > 1 ? "s" : ""} · `}
