@@ -454,13 +454,15 @@ func TestValidateConfig(t *testing.T) {
 	})
 }
 
-// TestClusterGate covers #37 option (a): --redis-cluster-nodes forces every
-// write feature off, because the fenced Lua batches behind them touch keys
-// outside the declared KEYS and Redis Cluster rejects that.
+// TestClusterGate covers #37 option (a): --redis-cluster-nodes forces the
+// stats, error-index and hygiene writers off, because their fenced Lua
+// batches touch keys outside the declared KEYS and Redis Cluster rejects
+// that. Bulk jobs stay on: their keys share the job's hash tag (#26).
 func TestClusterGate(t *testing.T) {
 	connOpt := asynq.RedisClientOpt{Addr: "127.0.0.1:6379"}
 	single := buildOptions(&Config{RedisAddr: "127.0.0.1:6379"}, connOpt)
 	cluster := buildOptions(&Config{RedisClusterNodes: "10.0.0.1:6379,10.0.0.2:6379"}, connOpt)
+	clusterNoJobs := buildOptions(&Config{RedisClusterNodes: "10.0.0.1:6379", DisableJobs: true}, connOpt)
 
 	Convey("Given the redis-cluster startup gate (#37)", t, func() {
 		Convey("When a single redis server is configured", func() {
@@ -472,15 +474,19 @@ func TestClusterGate(t *testing.T) {
 			})
 		})
 		Convey("When --redis-cluster-nodes is set", func() {
-			Convey("Then the four write features are forced off", func() {
+			Convey("Then the three fenced writers are forced off", func() {
 				So(cluster.StatsDisabled, ShouldBeTrue)
 				So(cluster.ErrorIndexDisabled, ShouldBeTrue)
 				So(cluster.HygieneDisabled, ShouldBeTrue)
-				So(cluster.JobsDisabled, ShouldBeTrue)
+			})
+			Convey("Then bulk jobs stay on unless --disable-jobs is set", func() {
+				So(cluster.JobsDisabled, ShouldBeFalse)
+				So(clusterNoJobs.JobsDisabled, ShouldBeTrue)
 			})
 			Convey("Then the notice names the unavailable features", func() {
 				So(clusterGateNotice, ShouldContainSubstring, "Redis Cluster")
-				So(strings.Contains(clusterGateNotice, "write features"), ShouldBeTrue)
+				So(strings.Contains(clusterGateNotice, "error index"), ShouldBeTrue)
+				So(strings.Contains(clusterGateNotice, "Bulk jobs stay available"), ShouldBeTrue)
 			})
 		})
 	})

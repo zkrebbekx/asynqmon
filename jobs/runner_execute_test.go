@@ -188,7 +188,7 @@ func TestExecuteAbortsWhenRenewalFails(t *testing.T) {
 
 	r, j, cs, token := seedExecutableJob(t, rc, insp, client, "jq_renew", 3)
 	// A successor takes the lease over before the batch starts.
-	if err := rc.Set(ctx, leaseKey(j.ID), "another-replica", time.Minute).Err(); err != nil {
+	if err := rc.Set(ctx, r.store.keys.lease(j.ID), "another-replica", time.Minute).Err(); err != nil {
 		t.Fatalf("seeding successor lease: %v", err)
 	}
 	calls := 0
@@ -274,7 +274,7 @@ func TestProgressWriteSetsArtifactTTLs(t *testing.T) {
 	Convey("Given one fence-guarded progress write", t, func() {
 		Convey("When the script returns (no trailing EXPIRE pipeline exists any more)", func() {
 			Convey("Then all three artifact keys already carry a TTL", func() {
-				for _, k := range []string{candidatesKey(j.ID), sampleKey(j.ID), failuresKey(j.ID)} {
+				for _, k := range []string{store.keys.candidates(j.ID), store.keys.sample(j.ID), store.keys.failures(j.ID)} {
 					pttl := rc.PTTL(ctx, k).Val()
 					So(pttl, ShouldBeGreaterThan, 0)
 					So(pttl, ShouldBeLessThanOrEqualTo, jobTTL)

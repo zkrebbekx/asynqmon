@@ -127,6 +127,13 @@ guidance for the move is in [docs/UPGRADING.md](docs/UPGRADING.md).
     outcomes and keeps records for 24 hours, not 7 days. Records written
     under the old defaults expire on their own.
 
+## [Unreleased]
+
+### Added
+
+- (jobs): Bulk jobs run on Redis Cluster. On a cluster the job keys carry the job id as a hash tag (`asynqmon:jobs:{<id>}`), so the claim, progress and state scripts stay in one slot. The job hash and the job index are written in two steps there, because one transaction cannot span two slots. `--redis-cluster-nodes` no longer forces `--disable-jobs` on. A single instance and Sentinel keep the untagged keys. Reported with a first fix by @kariuki-george (#26)
+- (ci): A Redis Cluster job runs the bulk-jobs store and runner suites against a six-node cluster
+
 ## [0.11.1] - 2026-12-21
 
 ### Security

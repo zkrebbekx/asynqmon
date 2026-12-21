@@ -108,6 +108,39 @@ jobs:
             exit 1
           fi
 
+  redis-cluster:
+    name: Bulk jobs on Redis Cluster
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      # Six nodes (three masters, three replicas) in one container on the
+      # host network. Bulk jobs are the only write feature enabled on a
+      # cluster; these suites prove their scripts never cross slots (#26).
+      - name: Start a Redis Cluster
+        run: |
+          docker run -d --name redis-cluster --network host --entrypoint sh redis:7-alpine -c '
+            for p in 7000 7001 7002 7003 7004 7005; do
+              redis-server --port $p --cluster-enabled yes --cluster-config-file /tmp/n$p.conf --save "" --appendonly no --daemonize yes
+            done
+            sleep 1
+            echo yes | redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 127.0.0.1:7004 127.0.0.1:7005 --cluster-replicas 1
+            tail -f /dev/null'
+          for i in $(seq 1 30); do
+            docker exec redis-cluster redis-cli -p 7000 cluster info 2>/dev/null | grep -q cluster_state:ok && exit 0
+            sleep 2
+          done
+          docker logs redis-cluster
+          exit 1
+      - name: Cluster suites
+        env:
+          ASYNQMON_TEST_REDIS_CLUSTER_ADDRS: 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+        run: go test -race -count=1 -run OnCluster -v ./jobs/
+
   helm:
     name: Helm chart lint and render
     runs-on: ubuntu-latest

@@ -31,7 +31,7 @@ Read this page before you change the image tag.
 | Background work | none | stats sweeper, error index, hygiene reports, bulk jobs |
 | Replicas | all equal | one replica holds each background role through a lease |
 | Redis version | any | 6.2 or later |
-| Redis Cluster | reads work | reads work; the write features are forced off |
+| Redis Cluster | reads work | reads and bulk jobs work; stats, error index and hygiene are forced off |
 | Error bodies | `text/plain` | `application/json`, generic for 5xx |
 | Shutdown | immediate | graceful, up to 10 seconds |
 
@@ -46,13 +46,17 @@ storage report). The binary runs `INFO server` once at startup, logs
 `redis: server version X`, and prints a `WARNING` line when the server is
 below 6.2.
 
-**Redis Cluster is not supported for the write features.** The fenced Lua
-batches call `redis.call` on keys that the script does not declare in `KEYS`,
-which Redis Cluster rejects. Setting `--redis-cluster-nodes` therefore forces
-`--disable-stats`, `--disable-error-index`, `--disable-hygiene` and
-`--disable-jobs` on, and the binary logs that once. The Overview, Errors,
-Hygiene and Operations screens are then unavailable. Use a single instance or
-Sentinel if you want them.
+**Redis Cluster supports bulk jobs, not the other write features.** Each
+job's keys carry the job id as a hash tag (`asynqmon:jobs:{<id>}`), so every
+job script stays in one slot. The fenced Lua batches of the stats sweeper,
+the error index and the hygiene reports call `redis.call` on keys that the
+script does not declare in `KEYS`, which Redis Cluster rejects. Setting
+`--redis-cluster-nodes` therefore forces `--disable-stats`,
+`--disable-error-index` and `--disable-hygiene` on, and the binary logs that
+once. The Overview, Errors and Hygiene screens are then unavailable. Use a
+single instance or Sentinel if you want them. A single instance and Sentinel
+keep the untagged job keys, so jobs created before an upgrade stay
+readable.
 
 ## The Redis ACL the fork needs
 
