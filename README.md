@@ -27,7 +27,7 @@ Please make sure the version compatibility with the Asynq package you are using.
 
 | Component | Requirement |
 | --- | --- |
-| Redis | 6.2 or later, single instance or Sentinel. Redis Cluster runs the read-only console only (see below). |
+| Redis | 6.2 or later, single instance or Sentinel. Redis Cluster runs the console and bulk jobs only (see below). |
 | asynq | 0.24.x - 0.26.x |
 | Go (build from source) | the version in `go.mod` (1.26) |
 | Node (build from source) | 22 or later |
@@ -69,14 +69,16 @@ ACL SETUSER asynqmon on >CHANGEME \
 Pass the user with `--redis-username` / `REDIS_USERNAME` and the password
 with `--redis-password` / `REDIS_PASSWORD`.
 
-**Redis Cluster.** `--redis-cluster-nodes` connects, and the read-only
-console works, but the write features do not: the fenced Lua batches call
-`redis.call` on keys that the script never declares in `KEYS`, which Redis
-Cluster rejects with `CROSSSLOT` or "Script attempted to access a non local
-key in a cluster node". The binary therefore forces `--disable-stats`,
-`--disable-error-index`, `--disable-hygiene` and `--disable-jobs` on when
+**Redis Cluster.** `--redis-cluster-nodes` connects. The console and bulk
+jobs (the Operations screen) work: each job's keys carry the job id as a hash
+tag (`asynqmon:jobs:{<id>}`), so every job script stays in one slot. The
+stats sweeper, the error index and the hygiene reports do not work: their
+fenced Lua batches call `redis.call` on keys that the script never declares
+in `KEYS`, which Redis Cluster rejects with `CROSSSLOT` or "Script attempted
+to access a non local key in a cluster node". The binary therefore forces
+`--disable-stats`, `--disable-error-index` and `--disable-hygiene` on when
 `--redis-cluster-nodes` is set, and logs that once at startup. The Overview,
-Errors, Hygiene and Operations screens are unavailable in that mode.
+Errors and Hygiene screens are unavailable in that mode.
 
 **Upgrading.** Read [docs/UPGRADING.md](docs/UPGRADING.md) before you move a
 deployment from upstream `hibiken/asynqmon` 0.7.2 to this fork. It lists the
@@ -295,8 +297,8 @@ Example:
 $ ./asynqmon --redis-cluster-nodes=localhost:7000,localhost:7001,localhost:7002,localhost:7003,localhost:7004,localhost:7006
 ```
 
-On Redis Cluster the binary forces the background write features off and
-serves the read-only console only. See
+On Redis Cluster the binary forces the stats, error-index and hygiene
+writers off. The console and bulk jobs stay available. See
 [Requirements](#requirements) for the reason.
 
 ### Health check endpoint
