@@ -29,7 +29,7 @@ RUN npm ci && npm run build
 # Building a backend.
 #
 
-FROM --platform=$BUILDPLATFORM golang:1.26.10-alpine@sha256:87c65a688975c0b1d4585d204874c45ca78354670e3a5f11368c5a492303d696 AS backend
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS backend
 
 # CA bundle for the final scratch image: the binary dials TLS Redis
 # (--redis-tls / rediss:// URLs) and HTTPS Prometheus (--prometheus-addr),

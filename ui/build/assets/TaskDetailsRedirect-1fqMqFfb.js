@@ -1,0 +1,1 @@
+import{g as e,i as t,u as n}from"./vendor-n7sT3IG0.js";import{Ft as r,Z as i}from"./index-CDfbSPGH.js";var a=t();function o(){let{qname:t,taskId:o}=e();return!t||!o?a.jsx(n,{to:i().TASKS,replace:!0}):a.jsx(n,{to:`${i().TASKS}${r(t,o)}`,replace:!0})}export{o as default};
