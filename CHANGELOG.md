@@ -127,7 +127,7 @@ guidance for the move is in [docs/UPGRADING.md](docs/UPGRADING.md).
     outcomes and keeps records for 24 hours, not 7 days. Records written
     under the old defaults expire on their own.
 
-## [Unreleased]
+## [0.12.0] - 2026-12-21
 
 ### Added
 
